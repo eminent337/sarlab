@@ -262,7 +262,7 @@ class Graph:
                 prod = insar.loop_closure_check(_r(0), _r(1), _r(2), tolerance_rad=float(p.get("toleranceRad", 1.5)))
             elif op == "atmospheric-correction":
                 dem_p = _r(1) if len(ups) > 1 and isinstance(ups[1], RasterProduct) else (io.read(str(p["demPath"])) if p.get("demPath") else None)
-                prod = insar.atmospheric_correction(_r(0), dem=dem_p, method=str(p.get("method", "auto")), poly_order=int(p.get("polyOrder", 1)), corr_threshold=float(p.get("corrThreshold", 0.3)), primary_ztd=p.get("primaryZtdPath"), secondary_ztd=p.get("secondaryZtdPath"))
+                prod = insar.atmospheric_correction(_r(0), dem=dem_p, method=str(p.get("method", "auto")), poly_order=int(p.get("polyOrder", 1)), corr_threshold=float(p.get("corrThreshold", 0.3)), primary_ztd=p.get("primaryZtdPath"), secondary_ztd=p.get("secondaryZtdPath"), force=bool(p.get("force", False)))
             elif op == "los-decomposition":
                 ga = LOSGeometry("ASCENDING", float(p.get("ascIncidenceDeg", 39.0)), float(p.get("ascAzimuthDeg", -13.0)))
                 gd = LOSGeometry("DESCENDING", float(p.get("descIncidenceDeg", 39.0)), float(p.get("descAzimuthDeg", -167.0)))

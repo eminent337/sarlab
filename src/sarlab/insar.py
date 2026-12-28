@@ -438,6 +438,7 @@ def atmospheric_correction(
     primary_ztd: Optional[Union[str, Path]] = None,
     secondary_ztd: Optional[Union[str, Path]] = None,
     incidence_angle_deg: Optional[float] = None,
+    force: bool = False,
 ) -> RasterProduct:
     """MintPy Doin (2009) phase-elevation regression, planar ramp, or GACOS ZTD correction."""
     from scipy import linalg
@@ -467,6 +468,27 @@ def atmospheric_correction(
             std_before=round(std_before, 6),
             std_after=round(float(np.std(corr[valid])) if valid.any() else 0.0, 6),
             stats=array_stats(corr),
+        )
+
+    is_inverted_velocity = (
+        str(product.metadata.get("dataset") or "").strip().lower() == "velocity"
+        or "yr" in str(product.metadata.get("unit_attr") or product.units or "").strip().lower()
+    )
+    if is_inverted_velocity and mode == "auto" and dem is None and not force:
+        return product.with_array(
+            data.copy(),
+            engine="sarlab-atmospheric",
+            method_applied="skipped_inverted_velocity",
+            is_detrended_residual=False,
+            used_dem=False,
+            dem_phase_corr=None,
+            skipped_reason=(
+                "Input is already an inverted velocity product (mm/yr); "
+                "pass method='linear_ramp' or force=True to explicitly detrend a planar ramp."
+            ),
+            std_before=round(std_before, 6),
+            std_after=round(std_before, 6),
+            stats=array_stats(data),
         )
 
     h, w = data.shape

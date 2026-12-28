@@ -366,3 +366,26 @@ def test_ps_extract_converts_radians_over_stale_unit_attr_and_warns_on_wrapped()
     assert ps_u.metadata["wrapped_phase_warning"] is False
     assert "converted_from_units" not in ps_u.metadata
 
+
+def test_atmospheric_correction_preserves_inverted_velocity_unless_forced() -> None:
+    yy, xx = np.mgrid[0:24, 0:24]
+    vel = 12.0 + 0.05 * xx - 0.02 * yy
+    prod = sar.RasterProduct(
+        array=vel,
+        units="mm",
+        metadata={"dataset": "velocity", "unit_attr": "mm/yr"},
+    )
+    skipped = sar.atmospheric_correction(prod, method="auto")
+    assert skipped.metadata["method_applied"] == "skipped_inverted_velocity"
+    assert skipped.metadata["is_detrended_residual"] is False
+    assert float(np.nanmean(skipped.array)) == pytest.approx(float(np.nanmean(vel)), abs=1e-5)
+
+    forced = sar.atmospheric_correction(prod, method="auto", force=True)
+    assert forced.metadata["method_applied"] == "linear_ramp"
+    assert forced.metadata["is_detrended_residual"] is True
+    assert abs(float(np.nanmean(forced.array))) < 1e-4
+
+    explicit = sar.atmospheric_correction(prod, method="linear_ramp")
+    assert explicit.metadata["method_applied"] == "linear_ramp"
+    assert explicit.metadata["is_detrended_residual"] is True
+
