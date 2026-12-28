@@ -149,17 +149,51 @@ def _read_hdf5(path: Path) -> RasterProduct:
             0.0,
             _attr_float("Y_STEP", -0.0005),
         )
+        coh_arr: Optional[np.ndarray] = None
+        coherence_source: Optional[str] = None
+        if ds_name in ("velocity", "displacement"):
+            for cand_name in ("temporalCoherence.h5", "coherence.h5"):
+                coh_path = path.parent / cand_name
+                if not coh_path.is_file() or coh_path.resolve() == path.resolve():
+                    continue
+                try:
+                    with h5py.File(coh_path, "r") as chf:
+                        for cds_name in ("temporalCoherence", "coherence"):
+                            if (
+                                cds_name in chf
+                                and isinstance(chf[cds_name], h5py.Dataset)
+                                and chf[cds_name].ndim == 2
+                                and np.issubdtype(chf[cds_name].dtype, np.number)
+                                and tuple(chf[cds_name].shape) == tuple(arr.shape)
+                            ):
+                                raw_coh = np.asarray(chf[cds_name][()], dtype=np.float64)
+                                fin_coh = np.isfinite(raw_coh)
+                                clipped = np.full_like(raw_coh, np.nan)
+                                clipped[fin_coh] = np.clip(raw_coh[fin_coh], 0.0, 1.0)
+                                coh_arr = clipped
+                                coherence_source = str(coh_path)
+                                break
+                    if coh_arr is not None:
+                        break
+                except Exception:
+                    continue
+
+        meta: Dict[str, Any] = {
+            "engine": "h5py",
+            "dataset": ds_name,
+            "unit_attr": unit_str,
+            "stats": array_stats(arr),
+        }
+        if coherence_source is not None:
+            meta["coherence_source"] = coherence_source
+
         return RasterProduct(
             array=arr,
             transform=tf,
             crs="EPSG:4326",
             units=unit_str or ("m/yr" if ds_name == "velocity" else "unitless"),
-            metadata={
-                "engine": "h5py",
-                "dataset": ds_name,
-                "unit_attr": unit_str,
-                "stats": array_stats(arr),
-            },
+            coherence=coh_arr,
+            metadata=meta,
             product_path=str(path),
         )
 

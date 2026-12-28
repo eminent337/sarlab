@@ -45,6 +45,7 @@ def interferogram(
         a2 = None
         has_pair = False
 
+    coherence_source = "phasor_window"
     if has_pair and a2 is not None:
         if np.iscomplexobj(a1) or np.iscomplexobj(a2):
             c1 = np.asarray(a1, dtype=np.complex128)
@@ -62,6 +63,7 @@ def interferogram(
             d2 = ndimage.uniform_filter(p2_arr, size=win, mode="reflect") * n_pix / cnt
             coh = np.clip(np.sqrt(nr * nr + ni * ni) / np.maximum(np.sqrt(d1 * d2), 1e-12), 0.0, 1.0)
             mode = "complex_slc_interferogram"
+            coherence_source = "complex_slc"
         else:
             r1, r2 = np.asarray(a1, dtype=np.float64), np.asarray(a2, dtype=np.float64)
             valid = np.isfinite(r1) & np.isfinite(r2)
@@ -76,6 +78,7 @@ def interferogram(
                 1.0,
             )
             mode = "differential_phase"
+            coherence_source = "phasor_window"
     else:
         r1 = np.asarray(a1, dtype=np.float64)
         valid = np.isfinite(r1)
@@ -83,15 +86,20 @@ def interferogram(
         scale = (4.0 * np.pi) / wl
         rng = float(np.nanpercentile(np.abs(r1), 98)) if valid.any() else 1.0
         phase = np.angle(np.exp(1j * (r1 if rng <= 2.0 * np.pi else scale * (r1 / 1000.0))))
-        phasor = np.where(valid, np.exp(1j * np.nan_to_num(phase, nan=0.0)), 0.0)
-        coh = np.clip(
-            np.sqrt(
-                ndimage.uniform_filter(phasor.real, size=win) ** 2
-                + ndimage.uniform_filter(phasor.imag, size=win) ** 2
-            ),
-            0.0,
-            1.0,
-        )
+        if reference.coherence is not None and reference.coherence.shape == r1.shape:
+            coh = np.clip(np.asarray(reference.coherence, dtype=np.float64), 0.0, 1.0)
+            coherence_source = "upstream_product"
+        else:
+            phasor = np.where(valid, np.exp(1j * np.nan_to_num(phase, nan=0.0)), 0.0)
+            coh = np.clip(
+                np.sqrt(
+                    ndimage.uniform_filter(phasor.real, size=win) ** 2
+                    + ndimage.uniform_filter(phasor.imag, size=win) ** 2
+                ),
+                0.0,
+                1.0,
+            )
+            coherence_source = "phasor_window"
         mode = "single_raster_rewrap"
 
     phase = np.asarray(phase, dtype=np.float64)
@@ -105,6 +113,7 @@ def interferogram(
         keep_reference=False,
         engine="sarlab-insar",
         mode=mode,
+        coherence_source=coherence_source,
         mean_coherence=mean_coh,
         stats=array_stats(phase),
     )
@@ -499,6 +508,8 @@ def atmospheric_correction(
         corr,
         engine="sarlab-atmospheric",
         method_applied=method_applied,
+        is_detrended_residual=True,
+        product_role="detrended_residual",
         used_dem=used_dem,
         dem_phase_corr=round(dem_corr, 4) if dem_corr is not None else None,
         coeffs=[round(float(c), 6) for c in coeffs],
@@ -630,9 +641,53 @@ def ps_extract(
         mask = np.isfinite(vel_mm) & (np.abs(vel_mm) < 500.0)
 
     rows, cols = np.where(mask)
-    if rows.size > max(1, int(max_points)):
-        idx = np.linspace(0, rows.size - 1, int(max_points), dtype=int)
-        rows, cols = rows[idx], cols[idx]
+    n_candidates = int(rows.size)
+    coh_vals = coh[rows, cols] if n_candidates > 0 else np.empty(0, dtype=np.float64)
+    is_synthetic_flat = (
+        product.metadata.get("coherence_source") == "phasor_window"
+        and coh_vals.size > 0
+        and float(np.percentile(coh_vals, 5)) >= 0.999
+    )
+    has_real_coh = bool(coh_vals.size > 1 and float(np.ptp(coh_vals)) > 1e-4 and not is_synthetic_flat)
+    target = max(1, int(max_points))
+    sampling_method = "all_candidates"
+
+    if n_candidates > target:
+        r0, r1 = int(rows.min()), int(rows.max())
+        c0, c1 = int(cols.min()), int(cols.max())
+        span_r = max(1, r1 - r0 + 1)
+        span_c = max(1, c1 - c0 + 1)
+
+        def _pick_stratified(n_cells_target: float) -> Tuple[np.ndarray, np.ndarray]:
+            ny = max(1, int(np.floor(np.sqrt(max(1.0, n_cells_target) * span_r / span_c))))
+            nx = max(1, int(np.floor(max(1.0, n_cells_target) / ny)))
+            cr = np.minimum(((rows - r0) * ny) // span_r, ny - 1)
+            cc = np.minimum(((cols - c0) * nx) // span_c, nx - 1)
+            cell_id = cr * nx + cc
+            r_center = r0 + (cr + 0.5) * (span_r / ny)
+            c_center = c0 + (cc + 0.5) * (span_c / nx)
+            dist2 = ((rows - r_center) / max(span_r / ny, 1.0)) ** 2 + (
+                (cols - c_center) / max(span_c / nx, 1.0)
+            ) ** 2
+            score = (coh_vals - 1e-4 * dist2) if has_real_coh else (-dist2)
+            order = np.lexsort((-score, cell_id))
+            _, first_idx = np.unique(cell_id[order], return_index=True)
+            return order[first_idx], score
+
+        fill_ratio = max(0.05, min(1.0, n_candidates / float(span_r * span_c)))
+        n_cells_target = target / fill_ratio
+        chosen, _score = _pick_stratified(n_cells_target)
+        if chosen.size < int(0.85 * target) and chosen.size < n_candidates:
+            n_cells_target = n_cells_target * (target / max(1, chosen.size))
+            chosen, _score = _pick_stratified(n_cells_target)
+        if chosen.size > target:
+            if has_real_coh:
+                rank = np.argsort(-coh_vals[chosen], kind="stable")[:target]
+                chosen = chosen[rank]
+            else:
+                chosen = chosen[np.linspace(0, chosen.size - 1, target, dtype=int)]
+        rows, cols = rows[chosen], cols[chosen]
+        sampling_method = "2d_stratified_coherence" if has_real_coh else "2d_stratified_grid"
 
     aff = Affine.from_gdal(*product.transform)
     feats = []
@@ -648,10 +703,33 @@ def ps_extract(
                 "col": int(c),
             },
         })
+
+    if rows.size > 0:
+        sel_vel = vel_mm[rows, cols]
+        sel_coh = coh[rows, cols]
+        ps_stats: Dict[str, Any] = {
+            "velocity_min_mm_yr": round(float(np.min(sel_vel)), 4),
+            "velocity_max_mm_yr": round(float(np.max(sel_vel)), 4),
+            "velocity_mean_mm_yr": round(float(np.mean(sel_vel)), 4),
+            "velocity_std_mm_yr": round(float(np.std(sel_vel)), 4),
+            "coherence_min": round(float(np.min(sel_coh)), 4),
+            "coherence_max": round(float(np.max(sel_coh)), 4),
+            "coherence_mean": round(float(np.mean(sel_coh)), 4),
+        }
+    else:
+        ps_stats = {}
+
     return VectorProduct(
         geojson={"type": "FeatureCollection", "features": feats},
         crs=product.crs,
-        metadata={"engine": "sarlab-ps-insar", "coherence_threshold": float(coherence_threshold)},
+        metadata={
+            "engine": "sarlab-ps-insar",
+            "coherence_threshold": float(coherence_threshold),
+            "sampling_method": sampling_method,
+            "candidates_passing_threshold": n_candidates,
+            "coherence_is_uniform": not has_real_coh,
+            "stats": ps_stats,
+        },
     )
 
 

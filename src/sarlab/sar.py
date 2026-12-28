@@ -217,11 +217,14 @@ def subset(
     if c1 <= c0 or r1 <= r0:
         raise ValueError("Subset bounds lie outside raster extent.")
     cropped = product.array[r0:r1, c0:c1]
-    ox, oy = aff @ (c0, r0)
-    new_tf = Affine(aff.a, aff.b, ox, aff.d, aff.e, oy).to_gdal()
+    has_coh = product.coherence is not None and product.coherence.shape == product.shape
+    cropped_coh = product.coherence[r0:r1, c0:c1].copy() if has_coh and product.coherence is not None else None
+    aff_ox, aff_oy = aff @ (c0, r0)
+    new_tf = Affine(aff.a, aff.b, aff_ox, aff.d, aff.e, aff_oy).to_gdal()
     return product.with_array(
         cropped,
         transform=tuple(float(v) for v in new_tf),  # type: ignore[arg-type]
+        coherence=cropped_coh,
         keep_coherence=False,
         stats=array_stats(cropped),
     )
@@ -252,12 +255,15 @@ def s1_burst_subset(
         raise ValueError(f"Burst range {fb}-{lb} (linesPerBurst={lpb}) exceeds height {h}.")
 
     cropped = product.array[r0:r1, :]
+    has_coh = product.coherence is not None and product.coherence.shape == product.shape
+    cropped_coh = product.coherence[r0:r1, :].copy() if has_coh and product.coherence is not None else None
     aff = Affine.from_gdal(*product.transform)
     ox, oy = aff @ (0, r0)
     new_tf = Affine(aff.a, aff.b, ox, aff.d, aff.e, oy).to_gdal()
     return product.with_array(
         cropped,
         transform=tuple(float(v) for v in new_tf),  # type: ignore[arg-type]
+        coherence=cropped_coh,
         keep_coherence=False,
         engine="sarlab-burst-subset",
         first_burst=fb,
@@ -281,11 +287,17 @@ def multilook(product: RasterProduct, rg_looks: int = 2, az_looks: int = 2) -> R
     reshaped = arr[:h, :w].reshape(h // az, az, w // rg, rg)
     with np.errstate(all="ignore"):
         out = np.nanmean(reshaped, axis=(1, 3))
+    out_coh = None
+    if product.coherence is not None and product.coherence.shape == product.shape:
+        coh_reshaped = np.asarray(product.coherence, dtype=np.float64)[:h, :w].reshape(h // az, az, w // rg, rg)
+        with np.errstate(all="ignore"):
+            out_coh = np.nanmean(coh_reshaped, axis=(1, 3))
     aff = Affine.from_gdal(*product.transform)
     new_tf = Affine(aff.a * rg, aff.b, aff.c, aff.d, aff.e * az, aff.f).to_gdal()
     return product.with_array(
         out,
         transform=tuple(float(v) for v in new_tf),  # type: ignore[arg-type]
+        coherence=out_coh,
         keep_coherence=False,
         engine="numpy",
         stats=array_stats(out),

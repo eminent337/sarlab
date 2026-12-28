@@ -256,3 +256,86 @@ def test_cli_info_and_orbit_info(tmp_path: Path) -> None:
     orb = json.loads(orb_res.stdout)
     assert orb["mission"] == "Sentinel-1A"
     assert orb["osv_count"] == 12
+
+
+def test_hdf5_companion_coherence_loaded_and_preserved_across_subset_and_interferogram(tmp_path: Path) -> None:
+    import h5py
+
+    h, w = 40, 60
+    yy, xx = np.mgrid[0:h, 0:w]
+    vel = -0.01 + 0.0002 * xx  # m/yr
+    coh = np.clip(0.2 + 0.75 * (yy / (h - 1)), 0.0, 1.0)
+
+    vel_path = tmp_path / "velocity.h5"
+    coh_path = tmp_path / "temporalCoherence.h5"
+    with h5py.File(vel_path, "w") as hf:
+        ds = hf.create_dataset("velocity", data=vel.astype(np.float32))
+        ds.attrs["UNIT"] = "m/year"
+        hf.attrs["X_FIRST"] = 14.0
+        hf.attrs["X_STEP"] = 0.001
+        hf.attrs["Y_FIRST"] = 38.0
+        hf.attrs["Y_STEP"] = -0.001
+    with h5py.File(coh_path, "w") as hf:
+        hf.create_dataset("temporalCoherence", data=coh.astype(np.float32))
+
+    loaded = sar.read(vel_path)
+    assert loaded.coherence is not None
+    assert loaded.coherence.shape == (h, w)
+    assert loaded.metadata["coherence_source"] == str(coh_path)
+    assert float(np.nanmin(loaded.coherence)) == pytest.approx(0.2, abs=1e-4)
+    assert float(np.nanmax(loaded.coherence)) == pytest.approx(0.95, abs=1e-4)
+
+    sub = sar.subset(loaded, window=(10, 10, 30, 20))
+    assert sub.coherence is not None
+    assert sub.coherence.shape == (20, 30)
+    assert float(np.nanmean(sub.coherence)) == pytest.approx(float(np.nanmean(coh[10:30, 10:40])), abs=1e-4)
+
+    ifg = sar.interferogram(sub)
+    assert ifg.metadata["mode"] == "single_raster_rewrap"
+    assert ifg.metadata["coherence_source"] == "upstream_product"
+    assert ifg.coherence is not None
+    assert float(np.nanmean(ifg.coherence)) == pytest.approx(float(np.nanmean(sub.coherence)), abs=1e-4)
+
+
+def test_ps_extract_2d_stratified_no_diagonal_striping_and_prefers_high_coherence() -> None:
+    h, w = 140, 180
+    yy, xx = np.mgrid[0:h, 0:w]
+    vel = 12.0 + 0.01 * xx - 0.005 * yy
+
+    # Case 1: Uniform coherence -> clean 2D stratified grid covering all 4 quadrants
+    prod_uniform = sar.RasterProduct(
+        array=vel,
+        coherence=np.ones((h, w), dtype=np.float64),
+        transform=(14.0, 0.001, 0.0, 38.0, 0.0, -0.001),
+        units="mm/yr",
+    )
+    ps_u = sar.ps_extract(prod_uniform, coherence_threshold=0.7, max_points=200)
+    assert 170 <= ps_u.feature_count <= 200
+    assert ps_u.metadata["sampling_method"] == "2d_stratified_grid"
+    assert ps_u.metadata["coherence_is_uniform"] is True
+    assert ps_u.metadata["candidates_passing_threshold"] == h * w
+    rows_u = [f["properties"]["row"] for f in ps_u.geojson["features"]]
+    cols_u = [f["properties"]["col"] for f in ps_u.geojson["features"]]
+    assert len(set(rows_u)) >= 10
+    assert len(set(cols_u)) >= 10
+    # Confirm coverage across all 4 quadrants
+    assert any(r < h // 2 and c < w // 2 for r, c in zip(rows_u, cols_u))
+    assert any(r < h // 2 and c >= w // 2 for r, c in zip(rows_u, cols_u))
+    assert any(r >= h // 2 and c < w // 2 for r, c in zip(rows_u, cols_u))
+    assert any(r >= h // 2 and c >= w // 2 for r, c in zip(rows_u, cols_u))
+
+    # Case 2: Varying coherence -> prefers high coherence pixels inside each 2D cell
+    coh = np.full((h, w), 0.72, dtype=np.float64)
+    coh[::10, ::10] = 0.99
+    prod_var = sar.RasterProduct(
+        array=vel,
+        coherence=coh,
+        transform=(14.0, 0.001, 0.0, 38.0, 0.0, -0.001),
+        units="mm/yr",
+    )
+    ps_v = sar.ps_extract(prod_var, coherence_threshold=0.7, max_points=100)
+    assert ps_v.metadata["sampling_method"] == "2d_stratified_coherence"
+    assert ps_v.metadata["coherence_is_uniform"] is False
+    assert ps_v.metadata["stats"]["coherence_mean"] > 0.95
+    assert "velocity_min_mm_yr" in ps_v.metadata["stats"]
+
