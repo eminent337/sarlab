@@ -1,6 +1,7 @@
 # `sarlab`
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/eminent337/sarlab/blob/main/examples/sarlab_etna_benchmark.ipynb)
+[![PyPI version](https://img.shields.io/pypi/v/sarlab.svg)](https://pypi.org/project/sarlab/)
 
 Zero-SNAP, zero-Java native Python **SAR & InSAR** processing engine with optional **PyTorch-CUDA GPU acceleration** and pure-C Stanford `snaphu` MCF unwrapping.
 
