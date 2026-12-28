@@ -339,3 +339,30 @@ def test_ps_extract_2d_stratified_no_diagonal_striping_and_prefers_high_coherenc
     assert ps_v.metadata["stats"]["coherence_mean"] > 0.95
     assert "velocity_min_mm_yr" in ps_v.metadata["stats"]
 
+
+def test_ps_extract_converts_radians_over_stale_unit_attr_and_warns_on_wrapped() -> None:
+    expected_mm = 2.9267 * (sar.SENTINEL1_WAVELENGTH_M * 1000.0) / (4.0 * math.pi)
+    wrapped_prod = sar.RasterProduct(
+        array=np.full((12, 12), 2.9267, dtype=np.float64),
+        coherence=np.ones((12, 12), dtype=np.float64),
+        units="rad",
+        metadata={"unit_attr": "mm/yr", "engine": "sarlab-baran-goldstein"},
+    )
+    ps_w = sar.ps_extract(wrapped_prod, coherence_threshold=0.7)
+    assert ps_w.feature_count == 144
+    assert ps_w.geojson["features"][0]["properties"]["velocity_mm_yr"] == pytest.approx(expected_mm, abs=1e-2)
+    assert ps_w.metadata["converted_from_units"] == "rad"
+    assert ps_w.metadata["wrapped_phase_warning"] is True
+    assert "warning" in ps_w.metadata
+
+    unwrapped_prod = sar.RasterProduct(
+        array=np.full((12, 12), 12.918, dtype=np.float64),
+        coherence=np.ones((12, 12), dtype=np.float64),
+        units="mm",
+        metadata={"unit_attr": "mm/yr", "engine": "snaphu-py-mcf"},
+    )
+    ps_u = sar.ps_extract(unwrapped_prod, coherence_threshold=0.7)
+    assert ps_u.geojson["features"][0]["properties"]["velocity_mm_yr"] == pytest.approx(12.918, abs=1e-3)
+    assert ps_u.metadata["wrapped_phase_warning"] is False
+    assert "converted_from_units" not in ps_u.metadata
+

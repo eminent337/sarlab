@@ -624,14 +624,27 @@ def ps_extract(
     from rasterio.transform import Affine
 
     arr = np.asarray(product.array, dtype=np.float64)
-    unit_low = str(product.metadata.get("unit_attr") or product.units or "").lower()
-    if "mm" in unit_low:
+    raw_units = str(product.units or "").strip()
+    unit_low = (raw_units or str(product.metadata.get("unit_attr") or "")).strip().lower()
+    converted_from_units: Optional[str] = None
+    if "rad" in unit_low:
+        wl = float(product.s1_metadata.get("wavelength_m") or SENTINEL1_WAVELENGTH_M)
+        vel_mm = arr * (wl * 1000.0) / (4.0 * np.pi)
+        converted_from_units = "rad"
+    elif "mm" in unit_low:
         vel_mm = arr
-    elif "m" in unit_low and "rad" not in unit_low:
+    elif "m" in unit_low:
         vel_mm = arr * 1000.0
     else:
         fin = arr[np.isfinite(arr)]
-        vel_mm = arr * 1000.0 if (fin.size > 0 and float(np.max(np.abs(fin))) <= 5.0 and "rad" not in unit_low) else arr
+        vel_mm = arr * 1000.0 if (fin.size > 0 and float(np.max(np.abs(fin))) <= 5.0) else arr
+
+    upstream_engine = str(product.metadata.get("engine") or "").lower()
+    wrapped_phase_warning = upstream_engine in (
+        "sarlab-insar",
+        "sarlab-baran-goldstein",
+        "sarlab-topo-removal",
+    )
 
     if product.coherence is not None and product.coherence.shape == arr.shape:
         coh = np.asarray(product.coherence, dtype=np.float64)
@@ -719,17 +732,27 @@ def ps_extract(
     else:
         ps_stats = {}
 
+    vec_meta: Dict[str, Any] = {
+        "engine": "sarlab-ps-insar",
+        "coherence_threshold": float(coherence_threshold),
+        "sampling_method": sampling_method,
+        "candidates_passing_threshold": n_candidates,
+        "coherence_is_uniform": not has_real_coh,
+        "wrapped_phase_warning": wrapped_phase_warning,
+        "stats": ps_stats,
+    }
+    if converted_from_units is not None:
+        vec_meta["converted_from_units"] = converted_from_units
+    if wrapped_phase_warning:
+        vec_meta["warning"] = (
+            "PS-Extraction received wrapped phase (rad) before Phase-Unwrap; "
+            "converted to mm via radar wavelength, but run Phase-Unwrap first for accurate deformation velocities."
+        )
+
     return VectorProduct(
         geojson={"type": "FeatureCollection", "features": feats},
         crs=product.crs,
-        metadata={
-            "engine": "sarlab-ps-insar",
-            "coherence_threshold": float(coherence_threshold),
-            "sampling_method": sampling_method,
-            "candidates_passing_threshold": n_candidates,
-            "coherence_is_uniform": not has_real_coh,
-            "stats": ps_stats,
-        },
+        metadata=vec_meta,
     )
 
 
