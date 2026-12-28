@@ -1,0 +1,8 @@
+dist/
+build/
+*.egg-info/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+sarlab_outputs/
+.venv/
