@@ -1,6 +1,7 @@
 # `sarlab`
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/eminent337/sarlab/blob/main/examples/sarlab_real_insar_benchmark.ipynb)
+[![Open In Colab (L2 InSAR)](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/eminent337/sarlab/blob/main/examples/sarlab_real_insar_benchmark.ipynb)
+[![Open In Colab (L1 TOPS)](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/eminent337/sarlab/blob/main/examples/sarlab_real_tops_benchmark.ipynb)
 [![PyPI version](https://img.shields.io/pypi/v/sarlab.svg)](https://pypi.org/project/sarlab/)
 [![CI](https://github.com/eminent337/sarlab/actions/workflows/ci.yml/badge.svg)](https://github.com/eminent337/sarlab/actions/workflows/ci.yml)
 
@@ -138,6 +139,19 @@ sarlab orbit-info S1A_OPER_AUX_POEORB_OPOD_20250101.EOF
 | **Mount Etna Real 3-Date Raw `.SAFE` `tops_stack`** (`20261018–20261030`, `auto_orbit=True`) | Real SNAPHU triangle loop closure **`PASSED` (`RMS = 0.1096 rad`, `0.0%` bad px)**; **`mean γ_temp = 0.9993`**; `11,976` valid px HDF5 (`108.9s` CPU) |
 | **PyTorch `torch.float64` TOPS Kernels** (`10,000` real Etna pts, `446–3,344 m`) | NumPy & PyTorch both **`0` pts > 1 mm** (`max = 0.10 mm`); cross-backend diff **`1.01e-8 deg` lon, `1.42e-9 deg` lat, `0.68 mm` height**; `geo_to_radar` exact **`0.00 s`** diff |
 | **NASA ARIA `S1-GUNW`** (Live Mount Etna, `2,381×3,987`) | `EPSG:4326`, `λ = 0.05547 m`, `65,536` valid px, `coh_mean = 0.398` |
+
+## Real-Satellite Validation Tests
+
+```bash
+# Offline unit & regression suite (runs in CI without network or credentials)
+pytest -v
+
+# Opt-in live zero-login validation (ESA AUX_POEORB, COMET-LiCSAR, Mount Etna DEM)
+SARLAB_RUN_LIVE=1 pytest -v tests/test_real_data_live.py
+
+# Optional full raw Level-1 Sentinel-1 .SAFE(.zip) TOPS & stack test
+SARLAB_RUN_LIVE=1 SARLAB_LIVE_SAFE_DIR=/path/to/safes pytest -v tests/test_real_data_live.py
+```
 
 ## Benchmarks & Standards Alignment
 | Stage | Reference Standard |

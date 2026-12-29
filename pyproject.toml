@@ -49,3 +49,8 @@ package-dir = { "" = "src" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+markers = [
+    "live: live real-satellite integration tests (opt-in via SARLAB_RUN_LIVE=1)",
+]
