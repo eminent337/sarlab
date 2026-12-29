@@ -3,6 +3,17 @@
 All notable changes to `sarlab` are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-29
+
+### Added
+- **Native Level-1 Sentinel-1 IW TOPS geometry (`sarlab.tops_geometry`, `sarlab.orbit`)**: clean-room Apache-2.0 `parse_s1_tops_xml()`, `llh_to_ecef()`, `ecef_to_llh()`, `geo_to_radar()`, `radar_to_geo()`, `compute_tops_deramp_phase()`, `deramp_burst()`, `reramp_burst()`, `tops_backgeocode()`, and `interpolate_orbit_hermite_pva()`. Live-verified against all 210 official ESA geolocation grid points on 2026 Sentinel-1C/1D (`0.0005 px` azimuth RMS, `0.0001 px` / `0.2 mm` range RMS).
+- **Native Level-1 Sentinel-1 IW TOPS InSAR & geocoding (`sarlab.tops_insar`)**: `open_s1_tops_safe()`, `read_s1_burst()`, `match_tops_bursts()`, `resample_tops_burst()` (Miranda 2017 deramp -> spline resample -> reramp + exact topographic phase removal), `estimate_esd_shift()` (CRLB-weighted 1-D periodogram maximization), `deburst_tops()`, `multilook_complex_interferogram()`, `geocode_tops()`, and `tops_interferogram()`. Live-verified end-to-end on real 2026 Sentinel-1C (`2026-10-24`) + Sentinel-1D (`2026-10-30`) Mount Etna `IW2 VV` SLCs + Copernicus GLO-30 DEM against COMET-LiCSAR `124D_05166_242921`: deramp BW `0.2849 -> 0.1468` (`3.22x` peak), ESD burst-overlap jump reduced `4,931x` (`+1.9725 rad` -> `-0.0004 rad` / `-0.00001 px` = `0.11 mm`), **`circ_corr = 0.9628`**, **`RMSE = 0.2950 rad (1.30 mm)`**, median residual **`0.62 mm`**, coherence **`r = 0.9291`**, and downstream Goldstein -> `snaphu-py-mcf` unwrap (`6s`).
+- **One-call multi-date raw `.SAFE.zip` stack runner (`sarlab.tops_stack`)**: single-master coregistration reusing Range-Doppler-DEM geometry across all secondary acquisitions, automatic SBAS pair network, triangle loop-closure QA, coherence-weighted SBAS/NSBAS inversion, optional spatiotemporal APS filtering, and HDF5 / GeoTIFF / PS GeoJSON export.
+- **Graph & CLI integration**: added `S1-TOPS-Interferogram` and `S1-TOPS-Stack` Graph operators (25 total) and `sarlab tops-ifg` / `sarlab tops-stack` CLI subcommands.
+
+### Fixed
+- Resolved `affine 2.4.0` vs. `3.0.1` operator compatibility (`@` / `*`) across `types.py`, `insar.py`, `sar.py`, and `io.py`, and removed ElementTree truth-value deprecation warnings in `graph.py`.
+
 ## [0.2.0] - 2026-12-29
 
 ### Added

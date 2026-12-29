@@ -8,7 +8,7 @@ Zero-SNAP, zero-Java native Python **SAR & InSAR** processing engine with option
 
 ## Features
 - **Zero Java / zero `gpt` install:** runs natively on NumPy, SciPy, Rasterio, and h5py.
-- **23+ real operators** across I/O (`read_interferogram`, full NASA NISAR L2 `LSAR`/`SSAR` support via `read_nisar_gunw` with `apply_ionosphere=True`, `read_nisar_gcov`, and `read_nisar_gslc`, plus `read_opera_disp`, `read_aria_gunw`, HTTP range-request `bounds` reads, `0.0` nodata masking, automatic `uint8` coherence scaling), Sentinel-1 metadata & burst cropping, SAR preprocessing, SAR analytics (flood, CCD, dual-pol indices), interferometry (complex $S_1 \cdot S_2^*$, DEM topo removal, Baran–Goldstein adaptive filtering with `float32` memory-safe mode, coherence-weighted PCG + tiled multi-core masked pure-C Stanford `snaphu` MCF unwrapping, offset-aware `network_loop_closure` QA, Doin/GACOS atmospheric correction), and deformation (variable-date MintPy/LiCSBAS SBAS WLS + NSBAS `TimeSeriesProduct`, `spatiotemporal_filter`, per-pixel ENU `los_decompose` with formal covariance, 2D stratified PS extraction).
+- **25 real operators** including **native Level-1 Sentinel-1 IW TOPS SLC -> Geocoded Interferogram & multi-date `tops_stack` time series** (zero Java, zero ESA SNAP), I/O (`read_interferogram`, full NASA NISAR L2 `LSAR`/`SSAR` support via `read_nisar_gunw` with `apply_ionosphere=True`, `read_nisar_gcov`, and `read_nisar_gslc`, plus `read_opera_disp`, `read_aria_gunw`, HTTP range-request `bounds` reads, `0.0` nodata masking, automatic `uint8` coherence scaling), Sentinel-1 metadata & burst cropping, SAR preprocessing, SAR analytics (flood, CCD, dual-pol indices), interferometry (complex $S_1 \cdot S_2^*$, DEM topo removal, Baran–Goldstein adaptive filtering with `float32` memory-safe mode, coherence-weighted PCG + tiled multi-core masked pure-C Stanford `snaphu` MCF unwrapping, offset-aware `network_loop_closure` QA, Doin/GACOS atmospheric correction), and deformation (variable-date MintPy/LiCSBAS SBAS WLS + NSBAS `TimeSeriesProduct`, `spatiotemporal_filter`, per-pixel ENU `los_decompose` with formal covariance, 2D stratified PS extraction).
 - **Transparent CUDA GPU acceleration (`device="auto"`):** batched `torch.fft.fft2` / `ifft2` for Baran–Goldstein phase filtering and FFT sub-pixel coregistration when a CUDA GPU is present (Colab T4/L4/A100), falling back cleanly to SciPy CPU everywhere else.
 - **Real Sentinel-1 POEORB/RESORB `.EOF` parsing** with piecewise **cubic Hermite orbit interpolation** (`< 5 mm` midpoint position error) and ECEF perpendicular baseline $B_\perp$.
 - **Functional API + Fluent `Graph` API + GraphXML + `sarlab` CLI.**
@@ -47,6 +47,31 @@ unw = sarlab.phase_unwrap(filt, mode="auto", output_units="mm")
 sarlab.write_geotiff(unw, "deformation_mm.tif")
 ```
 
+### Raw Level-1 Sentinel-1 IW TOPS `.SAFE.zip` -> Interferogram or Time Series (Zero SNAP)
+```python
+import sarlab
+
+# Two raw SLCs -> geocoded wrapped interferogram + coherence (with ESD + topo removal)
+ifg = sarlab.tops_interferogram(
+    "S1C_20261024.SAFE.zip",
+    "S1D_20261030.SAFE.zip",
+    dem="copernicus_glo30.tif",
+    subswath="IW2",
+    bounds=(14.92, 37.68, 15.08, 37.82),
+    geoid_offset_m=41.5,
+)
+
+# Multi-date raw SLC stack -> full HDF5 deformation time series + velocity (one call)
+ts = sarlab.tops_stack(
+    ["S1_d0.SAFE.zip", "S1_d1.SAFE.zip", "S1_d2.SAFE.zip", "S1_d3.SAFE.zip"],
+    dem="copernicus_glo30.tif",
+    subswath="IW2",
+    max_neighbors=2,
+)
+ts.save_hdf5("timeseries.h5")
+sarlab.write_geotiff(ts.to_velocity_product(), "velocity_mm_yr.tif")
+```
+
 ### Real Wrapped-Phase Interferogram (COMET-LiCSAR)
 ```python
 import sarlab
@@ -83,6 +108,8 @@ result = g.run(output_dir="./outputs")
 sarlab info
 sarlab run pipeline.xml --out ./outputs
 sarlab unwrap wrapped.tif -o unwrapped_mm.tif --mode auto --units mm
+sarlab tops-ifg pri.SAFE.zip sec.SAFE.zip --dem dem.tif -o ifg.tif --subswath IW2
+sarlab tops-stack d0.SAFE.zip d1.SAFE.zip d2.SAFE.zip --dem dem.tif -o ts.h5 --velocity-out vel.tif --ps-out ps.geojson
 sarlab orbit-info S1A_OPER_AUX_POEORB_OPOD_20250101.EOF
 ```
 
@@ -100,6 +127,8 @@ sarlab orbit-info S1A_OPER_AUX_POEORB_OPOD_20250101.EOF
 | **NASA NISAR L2 `GCOV`** (Live 2.11 GB, `17,640×17,892`) | Lazy-sliced **`18.1 MB / 2,114 MB`**, `HH = -10.18 dB`, Refined Lee speckle var `9.986 → 6.289`, L-band RVI **`0.803`** |
 | **NASA NISAR L2 `GSLC`** (Live 12.46 GB, `70,560×35,784`) | Lazy-sliced **`8.65 MB / 12,461 MB`**, `complex64`, `EPSG:32642`, `λ = 0.24393 m`, `65,536` valid complex pixels |
 | **NASA OPERA `DISP-S1`** (Live 407 MB, `7,241×9,831`) | Lazy-sliced **`9.18 MB / 407 MB`**, `EPSG:32612`, `λ = 0.05547 m`, `recommended_mask` applied (`mean = -2.4 mm`, `std = 1.3 mm`) |
+| **S1C/S1D Official ESA Geolocation Grid** (210 GCPs) | **`0.0005 px` azimuth RMS**, **`0.0001 px` (`0.2 mm`) range RMS** |
+| **Mount Etna Raw Level-1 S1C/S1D `IW2` vs. COMET-LiCSAR** (`20261024_20261030`) | Deramp BW `0.2849 → 0.1468` (`3.22×` peak); ESD jump `+1.9725 → -0.0004 rad` (`-0.00001 px` = `0.11 mm`, `4,931×` drop); vs. LiCSAR **`circ_corr = 0.9628`, `RMSE = 0.2950 rad (1.30 mm)`, median `0.62 mm`, coherence `r = 0.9291`**; Goldstein → `snaphu-py-mcf` (`6s`) |
 | **NASA ARIA `S1-GUNW`** (Live Mount Etna, `2,381×3,987`) | `EPSG:4326`, `λ = 0.05547 m`, `65,536` valid px, `coh_mean = 0.398` |
 
 ## Benchmarks & Standards Alignment
