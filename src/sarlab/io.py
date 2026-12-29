@@ -369,6 +369,85 @@ def _decode_crs_dataset(obj: Any, default: str = "EPSG:4326") -> str:
     return default
 
 
+def _open_h5(source: Union[str, Path, Any]) -> Tuple[Any, Optional[str]]:
+    import h5py
+
+    if isinstance(source, (str, Path)):
+        p = Path(source).expanduser()
+        if not p.is_file():
+            raise FileNotFoundError(f"HDF5/NetCDF-4 file not found: {p}")
+        return h5py.File(p, "r"), str(p)
+    return h5py.File(source, "r"), None
+
+
+def _compute_hdf5_window(
+    x: Optional[np.ndarray],
+    y: Optional[np.ndarray],
+    full_shape: Tuple[int, int],
+    *,
+    bounds: Optional[Tuple[float, float, float, float]] = None,
+    window: Optional[Tuple[int, int, int, int]] = None,
+) -> Tuple[slice, slice, Tuple[float, float, float, float, float, float], bool]:
+    """Compute lazy HDF5 (row_slice, col_slice, cropped_gdal_transform, flip_y)."""
+    from rasterio.transform import Affine
+    from rasterio.windows import from_bounds
+
+    full_h, full_w = int(full_shape[0]), int(full_shape[1])
+    if x is not None and y is not None:
+        tf, flip_y = _grid_from_xy_coords(x, y)
+    else:
+        tf, flip_y = (0.0, 1.0, 0.0, 0.0, 0.0, -1.0), False
+
+    if window is not None:
+        col_off, row_off, w_req, h_req = (int(v) for v in window)
+        c0 = max(0, min(full_w, col_off))
+        r0 = max(0, min(full_h, row_off))
+        cw = max(0, min(full_w - c0, w_req))
+        rh = max(0, min(full_h - r0, h_req))
+        if cw <= 0 or rh <= 0:
+            raise ValueError(f"Requested window {window} does not intersect shape {(full_h, full_w)}.")
+    elif bounds is not None:
+        aff = Affine.from_gdal(*tf)
+        win = from_bounds(*bounds, transform=aff).round_offsets().round_lengths()
+        c0 = max(0, min(full_w, int(win.col_off)))
+        r0 = max(0, min(full_h, int(win.row_off)))
+        cw = max(0, min(full_w - c0, int(win.width)))
+        rh = max(0, min(full_h - r0, int(win.height)))
+        if cw <= 0 or rh <= 0:
+            raise ValueError(f"Requested bounds {bounds} do not intersect product extent.")
+    else:
+        return slice(0, full_h), slice(0, full_w), tf, flip_y
+
+    aff = Affine.from_gdal(*tf)
+    new_tf_raw = tuple(float(v) for v in (aff * Affine.translation(c0, r0)).to_gdal())
+    new_tf = (new_tf_raw[0], new_tf_raw[1], new_tf_raw[2], new_tf_raw[3], new_tf_raw[4], new_tf_raw[5])
+    if flip_y:
+        nr0 = full_h - (r0 + rh)
+        nr1 = full_h - r0
+        return slice(nr0, nr1), slice(c0, c0 + cw), new_tf, True
+    return slice(r0, r0 + rh), slice(c0, c0 + cw), new_tf, False
+
+
+def _apply_fill_value(arr: np.ndarray, ds: Any) -> np.ndarray:
+    if np.iscomplexobj(arr):
+        out = arr.astype(np.complex128, copy=False)
+        bad = ~np.isfinite(out.real) | ~np.isfinite(out.imag)
+        if np.any(bad):
+            out = out.copy()
+            out[bad] = np.nan + 1j * np.nan
+        return out
+    out = arr.astype(np.float64, copy=False)
+    fill = ds.attrs.get("_FillValue")
+    if fill is not None:
+        try:
+            fv = float(fill[0] if np.ndim(fill) > 0 else fill)
+            if np.isfinite(fv):
+                out = np.where(out == fv, np.nan, out)
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
 def _nisar_band_root(hf: Any, product: str) -> Tuple[str, str]:
     for band in ("LSAR", "SSAR"):
         root = f"/science/{band}/{product}"
@@ -377,12 +456,15 @@ def _nisar_band_root(hf: Any, product: str) -> Tuple[str, str]:
     raise KeyError(f"Neither /science/LSAR/{product} nor /science/SSAR/{product} found in HDF5 file.")
 
 
-def _nisar_wavelength_m(hf: Any, freq_base: str, band: str) -> float:
-    for cand in (
+def _nisar_wavelength_m(hf: Any, freq_base: str, band: str, product: str = "", freq_grp: str = "") -> float:
+    cands = [
         f"{freq_base}/centerFrequency",
         f"{freq_base}/unwrappedInterferogram/centerFrequency",
         f"{freq_base}/wrappedInterferogram/centerFrequency",
-    ):
+    ]
+    if product and freq_grp:
+        cands.append(f"/science/{band}/{product}/metadata/sourceData/swaths/{freq_grp}/centerFrequency")
+    for cand in cands:
         obj = hf.get(cand)
         if obj is not None:
             try:
@@ -395,33 +477,31 @@ def _nisar_wavelength_m(hf: Any, freq_base: str, band: str) -> float:
 
 
 def read_nisar_gunw(
-    path: Union[str, Path],
+    path: Union[str, Path, Any],
     *,
     frequency: str = "A",
     polarization: Optional[str] = None,
     layer: str = "unwrapped",
     apply_ionosphere: bool = False,
     bounds: Optional[Tuple[float, float, float, float]] = None,
+    window: Optional[Tuple[int, int, int, int]] = None,
 ) -> RasterProduct:
-    """Read an official NASA NISAR Level-2 GUNW HDF5 interferogram product (LSAR/SSAR)."""
-    import h5py
+    """Read an official NASA NISAR Level-2 GUNW HDF5 interferogram product (LSAR/SSAR, lazy-sliced)."""
     from scipy import ndimage
-
-    p = Path(path).expanduser()
-    if not p.is_file():
-        raise FileNotFoundError(f"NISAR GUNW file not found: {p}")
 
     freq_grp = f"frequency{frequency.strip().upper()}"
     layer_key = layer.strip().lower()
     ifg_group_name = "wrappedInterferogram" if layer_key == "wrapped" else "unwrappedInterferogram"
     ds_name = "wrappedInterferogram" if layer_key == "wrapped" else "unwrappedPhase"
 
-    with h5py.File(p, "r") as hf:
+    hf, path_str = _open_h5(path)
+    label = path_str or "<stream>"
+    with hf:
         band, root = _nisar_band_root(hf, "GUNW")
         base = f"{root}/grids/{freq_grp}"
         ifg_grp_path = f"{base}/{ifg_group_name}"
         if ifg_grp_path not in hf:
-            raise KeyError(f"Group '{ifg_grp_path}' not found in NISAR GUNW file: {p.name}")
+            raise KeyError(f"Group '{ifg_grp_path}' not found in NISAR GUNW file: {label}")
         ifg_grp = hf[ifg_grp_path]
 
         if polarization is not None:
@@ -437,50 +517,62 @@ def read_nisar_gunw(
         ds_path = f"{ifg_grp_path}/{pol}/{ds_name}"
         coh_path = f"{ifg_grp_path}/{pol}/coherenceMagnitude"
         if ds_path not in hf:
-            raise KeyError(f"Dataset '{ds_path}' not found in NISAR GUNW file: {p.name}")
+            raise KeyError(f"Dataset '{ds_path}' not found in NISAR GUNW file: {label}")
 
-        raw = np.asarray(hf[ds_path][()])
+        ds = hf[ds_path]
+        full_shape = (int(ds.shape[0]), int(ds.shape[1]))
+        x_ds = hf.get(f"{ifg_grp_path}/xCoordinates") or hf.get(f"{base}/xCoordinates")
+        y_ds = hf.get(f"{ifg_grp_path}/yCoordinates") or hf.get(f"{base}/yCoordinates")
+        x_vals = np.asarray(x_ds[()], dtype=np.float64) if x_ds is not None else None
+        y_vals = np.asarray(y_ds[()], dtype=np.float64) if y_ds is not None else None
+        r_sl, c_sl, tf, flip_y = _compute_hdf5_window(x_vals, y_vals, full_shape, bounds=bounds, window=window)
+
+        raw = np.asarray(ds[r_sl, c_sl])
         if np.iscomplexobj(raw):
+            bad = ~np.isfinite(raw.real) | ~np.isfinite(raw.imag)
             arr = np.angle(raw).astype(np.float64)
-            arr[~np.isfinite(raw.real) | ~np.isfinite(raw.imag)] = np.nan
+            arr[bad] = np.nan
         else:
-            arr = raw.astype(np.float64)
+            arr = _apply_fill_value(raw, ds)
+
+        # Apply NASA validDataMask when present
+        vmask_path = f"{ifg_grp_path}/{pol}/validDataMask"
+        if vmask_path in hf and tuple(hf[vmask_path].shape) == full_shape:
+            vmask = np.asarray(hf[vmask_path][r_sl, c_sl])
+            arr = np.where(vmask == 0, np.nan, arr)
 
         ionosphere_corrected = False
         if apply_ionosphere and layer_key != "wrapped":
             iono_path = f"{ifg_grp_path}/{pol}/ionospherePhaseScreen"
             if iono_path in hf:
-                iono = np.asarray(hf[iono_path][()], dtype=np.float64)
-                if iono.shape != arr.shape:
-                    zoom_factors = (arr.shape[0] / iono.shape[0], arr.shape[1] / iono.shape[1])
-                    iono_safe = np.nan_to_num(iono, nan=0.0)
-                    iono_valid = np.isfinite(iono).astype(np.float64)
-                    num = ndimage.zoom(iono_safe, zoom_factors, order=1)
-                    den = ndimage.zoom(iono_valid, zoom_factors, order=1)
-                    iono = np.where(den > 0.5, num / np.maximum(den, 1e-12), np.nan)
+                ids = hf[iono_path]
+                if tuple(ids.shape) == full_shape:
+                    iono = _apply_fill_value(np.asarray(ids[r_sl, c_sl]), ids)
+                else:
+                    iono_full = _apply_fill_value(np.asarray(ids[()]), ids)
+                    zf = (full_shape[0] / iono_full.shape[0], full_shape[1] / iono_full.shape[1])
+                    num = ndimage.zoom(np.nan_to_num(iono_full, nan=0.0), zf, order=1)
+                    den = ndimage.zoom(np.isfinite(iono_full).astype(np.float64), zf, order=1)
+                    iono_up = np.where(den > 0.5, num / np.maximum(den, 1e-12), np.nan)
+                    iono = iono_up[r_sl, c_sl]
                 arr = arr - iono
                 ionosphere_corrected = True
 
         coh_arr: Optional[np.ndarray] = None
-        if coh_path in hf:
-            coh_raw = np.asarray(hf[coh_path][()], dtype=np.float64)
+        if coh_path in hf and tuple(hf[coh_path].shape) == full_shape:
+            cds = hf[coh_path]
+            coh_raw = _apply_fill_value(np.asarray(cds[r_sl, c_sl]), cds)
             coh_arr = np.clip(coh_raw, 0.0, 1.0)
 
-        wl_m = _nisar_wavelength_m(hf, base, band)
-        x_ds = hf.get(f"{ifg_grp_path}/xCoordinates") or hf.get(f"{base}/xCoordinates")
-        y_ds = hf.get(f"{ifg_grp_path}/yCoordinates") or hf.get(f"{base}/yCoordinates")
-        if x_ds is not None and y_ds is not None:
-            tf, flip_y = _grid_from_xy_coords(x_ds[()], y_ds[()])
-            if flip_y:
-                arr = arr[::-1, :]
-                if coh_arr is not None:
-                    coh_arr = coh_arr[::-1, :]
-        else:
-            tf = (0.0, 1.0, 0.0, 0.0, 0.0, -1.0)
+        if flip_y:
+            arr = arr[::-1, :]
+            if coh_arr is not None:
+                coh_arr = coh_arr[::-1, :]
+
+        wl_m = _nisar_wavelength_m(hf, base, band, product="GUNW", freq_grp=freq_grp)
         proj_obj = hf.get(f"{ifg_grp_path}/projection") or hf.get(f"{base}/projection")
         crs = _decode_crs_dataset(proj_obj, default="EPSG:4326")
 
-    arr, coh_arr, tf = _crop_array_by_bounds(arr, tf, bounds, coh=coh_arr)
     if coh_arr is not None:
         coh_arr[~np.isfinite(arr)] = np.nan
     meta: Dict[str, Any] = {
@@ -491,6 +583,7 @@ def read_nisar_gunw(
         "frequency": freq_grp,
         "polarization": pol,
         "layer": layer_key,
+        "full_shape": list(full_shape),
         "coherence_source": "nisar_gunw" if coh_arr is not None else None,
         "stats": array_stats(arr),
     }
@@ -504,30 +597,27 @@ def read_nisar_gunw(
         coherence=coh_arr,
         s1_metadata={"wavelength_m": wl_m, "mission": "NISAR", "band": band},
         metadata=meta,
-        product_path=str(p),
+        product_path=path_str,
     )
 
 
 def read_nisar_gcov(
-    path: Union[str, Path],
+    path: Union[str, Path, Any],
     *,
     frequency: str = "A",
     term: Optional[str] = None,
     bounds: Optional[Tuple[float, float, float, float]] = None,
+    window: Optional[Tuple[int, int, int, int]] = None,
 ) -> RasterProduct:
-    """Read an official NASA NISAR Level-2 GCOV RTC backscatter covariance HDF5 product (LSAR/SSAR)."""
-    import h5py
-
-    p = Path(path).expanduser()
-    if not p.is_file():
-        raise FileNotFoundError(f"NISAR GCOV file not found: {p}")
-
+    """Read an official NASA NISAR Level-2 GCOV RTC backscatter covariance HDF5 product (LSAR/SSAR, lazy-sliced)."""
     freq_grp = f"frequency{frequency.strip().upper()}"
-    with h5py.File(p, "r") as hf:
+    hf, path_str = _open_h5(path)
+    label = path_str or "<stream>"
+    with hf:
         band, root = _nisar_band_root(hf, "GCOV")
         base = f"{root}/grids/{freq_grp}"
         if base not in hf:
-            raise KeyError(f"Group '{base}' not found in NISAR GCOV file: {p.name}")
+            raise KeyError(f"Group '{base}' not found in NISAR GCOV file: {label}")
         fgrp = hf[base]
 
         if term is not None:
@@ -542,19 +632,20 @@ def read_nisar_gcov(
         if chosen_term not in fgrp:
             raise KeyError(f"Covariance term '{chosen_term}' not found under '{base}'.")
 
-        arr = np.asarray(fgrp[chosen_term][()], dtype=np.float64)
-        wl_m = _nisar_wavelength_m(hf, base, band)
+        ds = fgrp[chosen_term]
+        full_shape = (int(ds.shape[0]), int(ds.shape[1]))
         x_ds = fgrp.get("xCoordinates")
         y_ds = fgrp.get("yCoordinates")
-        if x_ds is not None and y_ds is not None:
-            tf, flip_y = _grid_from_xy_coords(x_ds[()], y_ds[()])
-            if flip_y:
-                arr = arr[::-1, :]
-        else:
-            tf = (0.0, 1.0, 0.0, 0.0, 0.0, -1.0)
+        x_vals = np.asarray(x_ds[()], dtype=np.float64) if x_ds is not None else None
+        y_vals = np.asarray(y_ds[()], dtype=np.float64) if y_ds is not None else None
+        r_sl, c_sl, tf, flip_y = _compute_hdf5_window(x_vals, y_vals, full_shape, bounds=bounds, window=window)
+
+        arr = _apply_fill_value(np.asarray(ds[r_sl, c_sl]), ds)
+        if flip_y:
+            arr = arr[::-1, :]
+        wl_m = _nisar_wavelength_m(hf, base, band, product="GCOV", freq_grp=freq_grp)
         crs = _decode_crs_dataset(fgrp.get("projection"), default="EPSG:4326")
 
-    arr, _coh, tf = _crop_array_by_bounds(arr, tf, bounds)
     return RasterProduct(
         array=arr,
         transform=tf,
@@ -568,32 +659,30 @@ def read_nisar_gcov(
             "band": band,
             "frequency": freq_grp,
             "term": chosen_term,
+            "full_shape": list(full_shape),
             "stats": array_stats(arr),
         },
-        product_path=str(p),
+        product_path=path_str,
     )
 
 
 def read_nisar_gslc(
-    path: Union[str, Path],
+    path: Union[str, Path, Any],
     *,
     frequency: str = "A",
     polarization: Optional[str] = None,
     bounds: Optional[Tuple[float, float, float, float]] = None,
+    window: Optional[Tuple[int, int, int, int]] = None,
 ) -> RasterProduct:
-    """Read an official NASA NISAR Level-2 GSLC geocoded complex SLC HDF5 product (LSAR/SSAR)."""
-    import h5py
-
-    p = Path(path).expanduser()
-    if not p.is_file():
-        raise FileNotFoundError(f"NISAR GSLC file not found: {p}")
-
+    """Read an official NASA NISAR Level-2 GSLC geocoded complex SLC HDF5 product (LSAR/SSAR, lazy-sliced)."""
     freq_grp = f"frequency{frequency.strip().upper()}"
-    with h5py.File(p, "r") as hf:
+    hf, path_str = _open_h5(path)
+    label = path_str or "<stream>"
+    with hf:
         band, root = _nisar_band_root(hf, "GSLC")
         base = f"{root}/grids/{freq_grp}"
         if base not in hf:
-            raise KeyError(f"Group '{base}' not found in NISAR GSLC file: {p.name}")
+            raise KeyError(f"Group '{base}' not found in NISAR GSLC file: {label}")
         fgrp = hf[base]
 
         if polarization is not None:
@@ -608,19 +697,20 @@ def read_nisar_gslc(
         if chosen_pol not in fgrp:
             raise KeyError(f"Polarization dataset '{chosen_pol}' not found under '{base}'.")
 
-        arr = np.asarray(fgrp[chosen_pol][()], dtype=np.complex128)
-        wl_m = _nisar_wavelength_m(hf, base, band)
+        ds = fgrp[chosen_pol]
+        full_shape = (int(ds.shape[0]), int(ds.shape[1]))
         x_ds = fgrp.get("xCoordinates")
         y_ds = fgrp.get("yCoordinates")
-        if x_ds is not None and y_ds is not None:
-            tf, flip_y = _grid_from_xy_coords(x_ds[()], y_ds[()])
-            if flip_y:
-                arr = arr[::-1, :]
-        else:
-            tf = (0.0, 1.0, 0.0, 0.0, 0.0, -1.0)
+        x_vals = np.asarray(x_ds[()], dtype=np.float64) if x_ds is not None else None
+        y_vals = np.asarray(y_ds[()], dtype=np.float64) if y_ds is not None else None
+        r_sl, c_sl, tf, flip_y = _compute_hdf5_window(x_vals, y_vals, full_shape, bounds=bounds, window=window)
+
+        arr = _apply_fill_value(np.asarray(ds[r_sl, c_sl]), ds)
+        if flip_y:
+            arr = arr[::-1, :]
+        wl_m = _nisar_wavelength_m(hf, base, band, product="GSLC", freq_grp=freq_grp)
         crs = _decode_crs_dataset(fgrp.get("projection"), default="EPSG:4326")
 
-    arr, _coh, tf = _crop_array_by_bounds(arr, tf, bounds)
     return RasterProduct(
         array=arr,
         transform=tf,
@@ -634,35 +724,38 @@ def read_nisar_gslc(
             "band": band,
             "frequency": freq_grp,
             "polarization": chosen_pol,
+            "full_shape": list(full_shape),
             "stats": array_stats(arr),
         },
-        product_path=str(p),
+        product_path=path_str,
     )
 
 
 def read_opera_disp(
-    path: Union[str, Path],
+    path: Union[str, Path, Any],
     *,
     layer: str = "displacement",
+    apply_recommended_mask: bool = False,
     bounds: Optional[Tuple[float, float, float, float]] = None,
+    window: Optional[Tuple[int, int, int, int]] = None,
 ) -> RasterProduct:
-    """Read an official NASA OPERA DISP-S1 NetCDF-4/HDF5 surface displacement product."""
-    import h5py
-
-    p = Path(path).expanduser()
-    if not p.is_file():
-        raise FileNotFoundError(f"OPERA DISP-S1 file not found: {p}")
-
-    with h5py.File(p, "r") as hf:
+    """Read an official NASA OPERA DISP-S1 NetCDF-4/HDF5 surface displacement product (lazy-sliced)."""
+    hf, path_str = _open_h5(path)
+    label = path_str or "<stream>"
+    with hf:
         if layer not in hf:
-            raise KeyError(f"Layer '{layer}' not found in OPERA DISP-S1 file: {p.name}")
+            raise KeyError(f"Layer '{layer}' not found in OPERA DISP-S1 file: {label}")
         ds = hf[layer]
-        arr = np.asarray(ds[()], dtype=np.float64)
-        fill = ds.attrs.get("_FillValue")
-        if fill is not None:
-            fv = float(fill[0] if np.ndim(fill) > 0 else fill)
-            if np.isfinite(fv):
-                arr = np.where(arr == fv, np.nan, arr)
+        full_shape = (int(ds.shape[0]), int(ds.shape[1]))
+        x_vals = np.asarray(hf["x"][()], dtype=np.float64) if "x" in hf else None
+        y_vals = np.asarray(hf["y"][()], dtype=np.float64) if "y" in hf else None
+        r_sl, c_sl, tf, flip_y = _compute_hdf5_window(x_vals, y_vals, full_shape, bounds=bounds, window=window)
+
+        arr = _apply_fill_value(np.asarray(ds[r_sl, c_sl]), ds)
+        if apply_recommended_mask and "recommended_mask" in hf and tuple(hf["recommended_mask"].shape) == full_shape:
+            rmask = np.asarray(hf["recommended_mask"][r_sl, c_sl])
+            arr = np.where(rmask == 0, np.nan, arr)
+
         raw_units = ds.attrs.get("units", "m")
         if isinstance(raw_units, (bytes, np.bytes_)):
             raw_units = raw_units.decode("utf-8", errors="ignore")
@@ -670,21 +763,27 @@ def read_opera_disp(
 
         coh_arr: Optional[np.ndarray] = None
         for cname in ("temporal_coherence", "interferometric_correlation"):
-            if cname in hf and tuple(hf[cname].shape) == tuple(arr.shape):
-                coh_arr = np.clip(np.asarray(hf[cname][()], dtype=np.float64), 0.0, 1.0)
+            if cname in hf and tuple(hf[cname].shape) == full_shape:
+                cds = hf[cname]
+                coh_arr = np.clip(_apply_fill_value(np.asarray(cds[r_sl, c_sl]), cds), 0.0, 1.0)
                 break
 
-        if "x" in hf and "y" in hf:
-            tf, flip_y = _grid_from_xy_coords(hf["x"][()], hf["y"][()])
-            if flip_y:
-                arr = arr[::-1, :]
-                if coh_arr is not None:
-                    coh_arr = coh_arr[::-1, :]
-        else:
-            tf = (0.0, 1.0, 0.0, 0.0, 0.0, -1.0)
+        if flip_y:
+            arr = arr[::-1, :]
+            if coh_arr is not None:
+                coh_arr = coh_arr[::-1, :]
+
+        s1_meta: Dict[str, Any] = {"mission": "OPERA-DISP-S1"}
+        cf_ds = hf.get("/identification/radar_center_frequency")
+        if cf_ds is not None:
+            try:
+                f_hz = float(np.asarray(cf_ds[()]).ravel()[0])
+                if np.isfinite(f_hz) and f_hz > 0:
+                    s1_meta["wavelength_m"] = SPEED_OF_LIGHT_M_S / f_hz
+            except Exception:
+                pass
         crs = _decode_crs_dataset(hf.get("spatial_ref"), default="EPSG:4326")
 
-    arr, coh_arr, tf = _crop_array_by_bounds(arr, tf, bounds, coh=coh_arr)
     if coh_arr is not None:
         coh_arr[~np.isfinite(arr)] = np.nan
     return RasterProduct(
@@ -693,62 +792,67 @@ def read_opera_disp(
         crs=crs,
         units=units,
         coherence=coh_arr,
+        s1_metadata=s1_meta,
         metadata={
             "engine": "h5py-opera-disp",
             "mission": "OPERA-DISP-S1",
             "product_type": "DISP-S1",
             "layer": layer,
+            "full_shape": list(full_shape),
+            "recommended_mask_applied": bool(apply_recommended_mask),
             "coherence_source": "opera_disp" if coh_arr is not None else None,
             "stats": array_stats(arr),
         },
-        product_path=str(p),
+        product_path=path_str,
     )
 
 
 def read_aria_gunw(
-    path: Union[str, Path],
+    path: Union[str, Path, Any],
     *,
     layer: str = "unwrappedPhase",
     bounds: Optional[Tuple[float, float, float, float]] = None,
+    window: Optional[Tuple[int, int, int, int]] = None,
 ) -> RasterProduct:
-    """Read an official NASA/JPL ARIA S1 GUNW NetCDF-4/HDF5 interferogram product."""
-    import h5py
-
-    p = Path(path).expanduser()
-    if not p.is_file():
-        raise FileNotFoundError(f"ARIA GUNW file not found: {p}")
-
+    """Read an official NASA/JPL ARIA S1 GUNW NetCDF-4/HDF5 interferogram product (lazy-sliced)."""
     base = "/science/grids/data"
-    with h5py.File(p, "r") as hf:
+    hf, path_str = _open_h5(path)
+    label = path_str or "<stream>"
+    with hf:
         ds_path = f"{base}/{layer}"
         if ds_path not in hf:
-            raise KeyError(f"Dataset '{ds_path}' not found in ARIA GUNW file: {p.name}")
+            raise KeyError(f"Dataset '{ds_path}' not found in ARIA GUNW file: {label}")
         ds = hf[ds_path]
-        arr = np.asarray(ds[()], dtype=np.float64)
-        fill = ds.attrs.get("_FillValue")
-        if fill is not None:
-            fv = float(fill[0] if np.ndim(fill) > 0 else fill)
-            if np.isfinite(fv):
-                arr = np.where(arr == fv, np.nan, arr)
-
-        coh_arr: Optional[np.ndarray] = None
-        coh_ds = hf.get(f"{base}/coherence") or hf.get(f"{base}/unfilteredCoherence")
-        if coh_ds is not None and tuple(coh_ds.shape) == tuple(arr.shape):
-            coh_arr = np.clip(np.asarray(coh_ds[()], dtype=np.float64), 0.0, 1.0)
+        full_shape = (int(ds.shape[0]), int(ds.shape[1]))
 
         x_ds = hf.get(f"{base}/longitude") or hf.get(f"{base}/x") or hf.get("longitude") or hf.get("x")
         y_ds = hf.get(f"{base}/latitude") or hf.get(f"{base}/y") or hf.get("latitude") or hf.get("y")
-        if x_ds is not None and y_ds is not None:
-            tf, flip_y = _grid_from_xy_coords(x_ds[()], y_ds[()])
-            if flip_y:
-                arr = arr[::-1, :]
-                if coh_arr is not None:
-                    coh_arr = coh_arr[::-1, :]
-        else:
-            tf = (0.0, 1.0, 0.0, 0.0, 0.0, -1.0)
+        x_vals = np.asarray(x_ds[()], dtype=np.float64) if x_ds is not None else None
+        y_vals = np.asarray(y_ds[()], dtype=np.float64) if y_ds is not None else None
+        r_sl, c_sl, tf, flip_y = _compute_hdf5_window(x_vals, y_vals, full_shape, bounds=bounds, window=window)
+
+        arr = _apply_fill_value(np.asarray(ds[r_sl, c_sl]), ds)
+        coh_arr: Optional[np.ndarray] = None
+        coh_ds = hf.get(f"{base}/coherence") or hf.get(f"{base}/unfilteredCoherence")
+        if coh_ds is not None and tuple(coh_ds.shape) == full_shape:
+            coh_arr = np.clip(_apply_fill_value(np.asarray(coh_ds[r_sl, c_sl]), coh_ds), 0.0, 1.0)
+
+        if flip_y:
+            arr = arr[::-1, :]
+            if coh_arr is not None:
+                coh_arr = coh_arr[::-1, :]
+
+        s1_meta: Dict[str, Any] = {"mission": "ARIA-S1-GUNW"}
+        cf_ds = hf.get("/science/radarMetaData/centerFrequency")
+        if cf_ds is not None:
+            try:
+                f_hz = float(np.asarray(cf_ds[()]).ravel()[0])
+                if np.isfinite(f_hz) and f_hz > 0:
+                    s1_meta["wavelength_m"] = SPEED_OF_LIGHT_M_S / f_hz
+            except Exception:
+                pass
         crs = _decode_crs_dataset(hf.get(f"{base}/crs") or hf.get("spatial_ref"), default="EPSG:4326")
 
-    arr, coh_arr, tf = _crop_array_by_bounds(arr, tf, bounds, coh=coh_arr)
     if coh_arr is not None:
         coh_arr[~np.isfinite(arr)] = np.nan
     return RasterProduct(
@@ -757,15 +861,17 @@ def read_aria_gunw(
         crs=crs,
         units="rad",
         coherence=coh_arr,
+        s1_metadata=s1_meta,
         metadata={
             "engine": "h5py-aria-gunw",
             "mission": "ARIA-S1-GUNW",
             "product_type": "GUNW",
             "layer": layer,
+            "full_shape": list(full_shape),
             "coherence_source": "aria_gunw" if coh_arr is not None else None,
             "stats": array_stats(arr),
         },
-        product_path=str(p),
+        product_path=path_str,
     )
 
 

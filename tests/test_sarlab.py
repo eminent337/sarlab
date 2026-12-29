@@ -808,5 +808,101 @@ def test_nisar_gcov_gslc_and_gunw_ionosphere_end_to_end(tmp_path: Path) -> None:
     assert float(np.sqrt(np.mean(diff ** 2))) < 2.5
 
 
+def test_lazy_hdf5_window_slicing_masks_and_stream_support(tmp_path: Path) -> None:
+    import io as _io
+    import h5py
+
+    h, w = 40, 40
+    x = np.linspace(500000.0, 500000.0 + (w - 1) * 20.0, w)
+    y = np.linspace(4180000.0 + (h - 1) * 20.0, 4180000.0, h)
+    freq_nisar = 1.229e9
+    freq_s1 = 5.405e9
+
+    # 1. NISAR GUNW via file-like stream + lazy window + validDataMask
+    gunw_p = tmp_path / "gunw_win.h5"
+    vmask = np.ones((h, w), dtype=np.uint8)
+    vmask[:4, :] = 0
+    with h5py.File(gunw_p, "w") as hf:
+        ug = hf.create_group("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram")
+        ug.create_dataset("xCoordinates", data=x)
+        ug.create_dataset("yCoordinates", data=y)
+        ug.create_dataset("projection", data=np.int32(32642))
+        hf["/science/LSAR/GUNW/grids/frequencyA"].create_dataset("centerFrequency", data=np.float64(freq_nisar))
+        pol = ug.create_group("HH")
+        pol.create_dataset("unwrappedPhase", data=np.full((h, w), 1.5, dtype=np.float32))
+        pol.create_dataset("coherenceMagnitude", data=np.full((h, w), 0.75, dtype=np.float32))
+        pol.create_dataset("validDataMask", data=vmask)
+
+    raw_bytes = gunw_p.read_bytes()
+    gw = sar.read_nisar_gunw(_io.BytesIO(raw_bytes), window=(8, 0, 16, 16))
+    assert gw.shape == (16, 16)
+    assert gw.metadata["full_shape"] == [40, 40]
+    assert np.all(np.isnan(gw.array[:4, :]))
+    assert np.all(np.isfinite(gw.array[4:, :]))
+    assert gw.transform[0] == pytest.approx(x[0] - 10.0 + 8 * 20.0, abs=1e-4)
+
+    # 2. NISAR GCOV & GSLC lazy window slicing
+    gcov_p = tmp_path / "gcov_win.h5"
+    with h5py.File(gcov_p, "w") as hf:
+        fg = hf.create_group("/science/LSAR/GCOV/grids/frequencyA")
+        fg.create_dataset("HHHH", data=np.full((h, w), 0.2, dtype=np.float32))
+        fg.create_dataset("xCoordinates", data=x)
+        fg.create_dataset("yCoordinates", data=y)
+        fg.create_dataset("projection", data=np.int32(32642))
+    gc = sar.read_nisar_gcov(gcov_p, window=(4, 6, 12, 10))
+    assert gc.shape == (10, 12)
+    assert gc.metadata["full_shape"] == [40, 40]
+    assert gc.transform[0] == pytest.approx(x[0] - 10.0 + 4 * 20.0, abs=1e-4)
+    assert gc.transform[3] == pytest.approx(y[0] + 10.0 - 6 * 20.0, abs=1e-4)
+
+    gslc_p = tmp_path / "gslc_win.h5"
+    with h5py.File(gslc_p, "w") as hf:
+        fg = hf.create_group("/science/LSAR/GSLC/grids/frequencyA")
+        fg.create_dataset("HH", data=np.full((h, w), 0.5 + 0.3j, dtype=np.complex64))
+        fg.create_dataset("xCoordinates", data=x)
+        fg.create_dataset("yCoordinates", data=y)
+        fg.create_dataset("projection", data=np.int32(32642))
+    gs = sar.read_nisar_gslc(gslc_p, window=(4, 6, 12, 10))
+    assert gs.shape == (10, 12)
+    assert gs.is_complex is True
+    assert gs.metadata["full_shape"] == [40, 40]
+
+    # 3. OPERA DISP-S1 lazy window + recommended_mask + radar_center_frequency
+    opera_p = tmp_path / "opera_win.nc"
+    rmask = np.ones((h, w), dtype=np.uint8)
+    rmask[2:5, 2:5] = 0
+    with h5py.File(opera_p, "w") as hf:
+        ds = hf.create_dataset("displacement", data=np.full((h, w), -0.005, dtype=np.float32))
+        ds.attrs["units"] = "meters"
+        hf.create_dataset("temporal_coherence", data=np.full((h, w), 0.85, dtype=np.float32))
+        hf.create_dataset("recommended_mask", data=rmask)
+        hf.create_dataset("x", data=x)
+        hf.create_dataset("y", data=y)
+        sr = hf.create_dataset("spatial_ref", data=np.int64(0))
+        sr.attrs["epsg_code"] = 32612
+        hf.create_group("/identification").create_dataset("radar_center_frequency", data=np.float64(freq_s1))
+    op = sar.read_opera_disp(opera_p, apply_recommended_mask=True, window=(2, 2, 12, 12))
+    assert op.shape == (12, 12)
+    assert op.metadata["recommended_mask_applied"] is True
+    assert op.s1_metadata["wavelength_m"] == pytest.approx(sar.SPEED_OF_LIGHT_M_S / freq_s1, abs=1e-6)
+    assert np.all(np.isnan(op.array[0:3, 0:3]))
+    assert np.all(np.isfinite(op.array[4:, 4:]))
+
+    # 4. ARIA S1-GUNW lazy window + centerFrequency
+    aria_p = tmp_path / "aria_win.nc"
+    with h5py.File(aria_p, "w") as hf:
+        g = hf.create_group("/science/grids/data")
+        g.create_dataset("unwrappedPhase", data=np.full((h, w), 0.8, dtype=np.float32))
+        g.create_dataset("coherence", data=np.full((h, w), 0.6, dtype=np.float32))
+        g.create_dataset("longitude", data=np.linspace(14.5, 15.3, w))
+        g.create_dataset("latitude", data=np.linspace(38.0, 37.3, h))
+        hf.create_group("/science/radarMetaData").create_dataset("centerFrequency", data=np.float32(freq_s1))
+    ar = sar.read_aria_gunw(aria_p, window=(2, 2, 12, 12))
+    assert ar.shape == (12, 12)
+    assert ar.metadata["full_shape"] == [40, 40]
+    assert ar.s1_metadata["wavelength_m"] == pytest.approx(sar.SPEED_OF_LIGHT_M_S / freq_s1, abs=1e-5)
+
+
+
 
 
