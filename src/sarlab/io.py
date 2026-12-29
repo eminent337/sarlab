@@ -74,11 +74,38 @@ def parse_s1_annotation_xml(xml_bytes: bytes) -> Dict[str, Any]:
     return meta
 
 
-def _read_rasterio(href: str, is_remote: bool = False) -> RasterProduct:
+def _read_rasterio(
+    href: str,
+    is_remote: bool = False,
+    *,
+    bounds: Optional[Tuple[float, float, float, float]] = None,
+    zero_is_nodata: bool = False,
+) -> RasterProduct:
     import rasterio
+    from rasterio.windows import Window, from_bounds
 
-    with rasterio.open(href) as src:
-        raw = src.read(1)
+    target_href = (
+        f"/vsicurl/{href}"
+        if is_remote and bounds is not None and href.startswith(("http://", "https://"))
+        else href
+    )
+    with rasterio.open(target_href) as src:
+        if bounds is not None:
+            west, south, east, north = bounds
+            win = from_bounds(west, south, east, north, transform=src.transform).round_offsets().round_lengths()
+            col_off = max(0, min(src.width, int(win.col_off)))
+            row_off = max(0, min(src.height, int(win.row_off)))
+            width = max(0, min(src.width - col_off, int(win.width)))
+            height = max(0, min(src.height - row_off, int(win.height)))
+            if width <= 0 or height <= 0:
+                raise ValueError(f"Requested bounds {bounds} do not intersect raster '{href}'.")
+            clipped_win = Window(col_off, row_off, width, height)
+            raw = src.read(1, window=clipped_win)
+            tf = tuple(float(x) for x in src.window_transform(clipped_win).to_gdal())
+        else:
+            raw = src.read(1)
+            tf = tuple(float(x) for x in src.transform.to_gdal())
+
         is_complex = np.iscomplexobj(raw)
         if is_complex:
             arr = raw.astype(np.complex128)
@@ -86,8 +113,9 @@ def _read_rasterio(href: str, is_remote: bool = False) -> RasterProduct:
             arr = raw.astype(np.float64)
             if src.nodata is not None:
                 arr = np.where(arr == src.nodata, np.nan, arr)
+            if zero_is_nodata:
+                arr = np.where(arr == 0.0, np.nan, arr)
         crs = src.crs.to_string() if src.crs else "EPSG:4326"
-        tf = tuple(float(x) for x in src.transform.to_gdal())
         return RasterProduct(
             array=arr,
             transform=(tf[0], tf[1], tf[2], tf[3], tf[4], tf[5]),
@@ -263,13 +291,16 @@ def read(
     path_or_href: Union[str, Path],
     polarization: str = "VV",
     subswath: str = "IW2",
+    *,
+    bounds: Optional[Tuple[float, float, float, float]] = None,
+    zero_is_nodata: bool = False,
 ) -> RasterProduct:
     """Read a GeoTIFF/COG/URL (real or complex SLC), MintPy HDF5, or Sentinel-1 .zip/.SAFE."""
     raw = str(path_or_href).strip()
     if not raw:
         raise ValueError("Input dataset path cannot be empty.")
     if raw.startswith(("http://", "https://")):
-        return _read_rasterio(raw, is_remote=True)
+        return _read_rasterio(raw, is_remote=True, bounds=bounds, zero_is_nodata=zero_is_nodata)
 
     p = Path(raw).expanduser()
     if not p.exists():
@@ -277,7 +308,7 @@ def read(
 
     suffix = p.suffix.lower()
     if suffix in (".tif", ".tiff", ".cog", ".vrt", ".img"):
-        return _read_rasterio(str(p), is_remote=False)
+        return _read_rasterio(str(p), is_remote=False, bounds=bounds, zero_is_nodata=zero_is_nodata)
     if suffix in (".h5", ".he5", ".hdf5"):
         return _read_hdf5(p)
     if suffix == ".zip":
@@ -285,6 +316,64 @@ def read(
     if p.is_dir() and suffix == ".safe":
         return _read_s1_safe(p, polarization=polarization, subswath=subswath)
     raise ValueError(f"Unsupported input format: '{p.name}'")
+
+
+def read_interferogram(
+    phase_path: Union[str, Path],
+    coherence_path: Optional[Union[str, Path]] = None,
+    *,
+    bounds: Optional[Tuple[float, float, float, float]] = None,
+    zero_is_nodata: bool = True,
+    wavelength_m: Optional[float] = None,
+) -> RasterProduct:
+    """Load a real wrapped interferometric phase GeoTIFF (radians) and optional coherence raster."""
+    phase_prod = read(phase_path, bounds=bounds, zero_is_nodata=zero_is_nodata)
+    arr = np.asarray(phase_prod.array, dtype=np.float64)
+    valid = np.isfinite(arr)
+    if valid.any():
+        pmin = float(np.nanmin(arr[valid]))
+        pmax = float(np.nanmax(arr[valid]))
+        if pmin < -np.pi - 1e-3 or pmax > np.pi + 1e-3:
+            wrapped = np.angle(np.exp(1j * np.nan_to_num(arr, nan=0.0)))
+            wrapped[~valid] = np.nan
+            arr = wrapped
+
+    s1_meta = dict(phase_prod.s1_metadata)
+    if wavelength_m is not None:
+        s1_meta["wavelength_m"] = float(wavelength_m)
+
+    coh_arr: Optional[np.ndarray] = None
+    meta: Dict[str, Any] = dict(phase_prod.metadata)
+    meta["mode"] = "wrapped_phase_file"
+
+    if coherence_path is not None:
+        coh_prod = read(coherence_path, bounds=bounds, zero_is_nodata=False)
+        coh_aligned = align_to_grid(coh_prod, phase_prod).astype(np.float64)
+        coh_dtype = str(coh_prod.metadata.get("dtype") or "").lower()
+        coh_fin = np.isfinite(coh_aligned)
+        scaled_from_uint8 = bool(
+            coh_dtype == "uint8"
+            or (coh_fin.any() and float(np.nanmax(coh_aligned[coh_fin])) > 1.01)
+        )
+        if scaled_from_uint8:
+            coh_aligned = coh_aligned / 255.0
+        coh_arr = np.clip(coh_aligned, 0.0, 1.0)
+        coh_arr[~valid] = np.nan
+        meta["coherence_source"] = "file"
+        meta["coherence_scaled_from_uint8"] = scaled_from_uint8
+        meta["mean_coherence"] = round(float(np.nanmean(coh_arr)), 4) if np.isfinite(coh_arr).any() else 0.0
+
+    meta["stats"] = array_stats(arr)
+    return RasterProduct(
+        array=arr,
+        transform=phase_prod.transform,
+        crs=phase_prod.crs,
+        units="rad",
+        coherence=coh_arr,
+        metadata=meta,
+        product_path=phase_prod.product_path,
+        s1_metadata=s1_meta,
+    )
 
 
 def align_to_grid(src: RasterProduct, ref: RasterProduct) -> np.ndarray:
@@ -393,6 +482,7 @@ __all__ = [
     "load_gacos_ztd",
     "parse_s1_annotation_xml",
     "read",
+    "read_interferogram",
     "write_geojson",
     "write_geotiff",
 ]

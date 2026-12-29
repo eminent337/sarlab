@@ -257,6 +257,7 @@ class Graph:
                     congruence=bool(p.get("congruence", True)),
                     output_units=str(p.get("outputUnits", "rad")),
                     max_iterations=int(p.get("maxIterations", 40)),
+                    cost=str(p.get("cost", "smooth")),
                 )
             elif op == "loop-closure-check":
                 prod = insar.loop_closure_check(_r(0), _r(1), _r(2), tolerance_rad=float(p.get("toleranceRad", 1.5)))

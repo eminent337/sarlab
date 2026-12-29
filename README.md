@@ -1,13 +1,13 @@
 # `sarlab`
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/eminent337/sarlab/blob/main/examples/sarlab_etna_benchmark.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/eminent337/sarlab/blob/main/examples/sarlab_real_insar_benchmark.ipynb)
 [![PyPI version](https://img.shields.io/pypi/v/sarlab.svg)](https://pypi.org/project/sarlab/)
 
 Zero-SNAP, zero-Java native Python **SAR & InSAR** processing engine with optional **PyTorch-CUDA GPU acceleration** and pure-C Stanford `snaphu` MCF unwrapping.
 
 ## Features
 - **Zero Java / zero `gpt` install:** runs natively on NumPy, SciPy, Rasterio, and h5py.
-- **23 real operators** across I/O, Sentinel-1 metadata & burst cropping, SAR preprocessing, SAR analytics (flood, CCD, dual-pol indices), interferometry (complex $S_1 \cdot S_2^*$, DEM topo removal, Baran–Goldstein adaptive filtering, coherence-weighted PCG + optional pure-C Stanford `snaphu` MCF unwrapping, LiCSBAS/MintPy loop-closure QA, Doin/GACOS atmospheric correction), and deformation (MintPy-matched SBAS SVD inversion, 2-D LOS decomposition with formal covariance, PS extraction).
+- **23 real operators** across I/O (including `read_interferogram` with windowed `bounds` reads, `0.0` nodata masking, and automatic `uint8` coherence scaling), Sentinel-1 metadata & burst cropping, SAR preprocessing, SAR analytics (flood, CCD, dual-pol indices), interferometry (complex $S_1 \cdot S_2^*$, DEM topo removal, Baran–Goldstein adaptive filtering, coherence-weighted PCG + masked pure-C Stanford `snaphu` MCF unwrapping, offset-aware LiCSBAS/MintPy loop-closure QA, Doin/GACOS atmospheric correction), and deformation (MintPy-matched SBAS SVD inversion, 2-D LOS decomposition with formal covariance, PS extraction).
 - **Transparent CUDA GPU acceleration (`device="auto"`):** batched `torch.fft.fft2` / `ifft2` for Baran–Goldstein phase filtering and FFT sub-pixel coregistration when a CUDA GPU is present (Colab T4/L4/A100), falling back cleanly to SciPy CPU everywhere else.
 - **Real Sentinel-1 POEORB/RESORB `.EOF` parsing** with piecewise **cubic Hermite orbit interpolation** (`< 5 mm` midpoint position error) and ECEF perpendicular baseline $B_\perp$.
 - **Functional API + Fluent `Graph` API + GraphXML + `sarlab` CLI.**
@@ -46,6 +46,21 @@ unw = sarlab.phase_unwrap(filt, mode="auto", output_units="mm")
 sarlab.write_geotiff(unw, "deformation_mm.tif")
 ```
 
+### Real Wrapped-Phase Interferogram (COMET-LiCSAR)
+```python
+import sarlab
+
+# Stream real wrapped phase (rad) + uint8 coherence scaled to [0, 1]
+ifg = sarlab.read_interferogram(
+    "20181222_20181228.geo.diff_unfiltered_pha.tif",
+    "20181222_20181228.geo.cc.tif",
+    bounds=(14.75, 37.55, 15.25, 37.95),
+    zero_is_nodata=True,
+)
+filt = sarlab.goldstein_filter(ifg, alpha=0.75, adaptive=True, device="auto")
+unw = sarlab.phase_unwrap(filt, mode="auto", coherence_threshold=0.35, output_units="rad")
+```
+
 ### Fluent `Graph` API (GraphXML-compatible)
 ```python
 from sarlab import Graph
@@ -76,7 +91,8 @@ sarlab orbit-info S1A_OPER_AUX_POEORB_OPOD_20250101.EOF
 |---|---|
 | **2048×2048 `complex64` Baran–Goldstein Filter** (Tesla T4, PyTorch 2.14+cu130) | **`1.126s` GPU vs `1.823s` CPU (`1.62×` speedup), `max_phase_diff = 0.000000e+00 rad`** |
 | **1024×1024 FFT Coregister** (Tesla T4) | **`0.278s` GPU vs `0.360s` CPU (`1.29×` speedup), identical `(dx=+3.1114, dy=-2.4997)`** |
-| **Mount Etna COMET-LiCSAR Sentinel-1A** (`124D_05166_242921`, `1400×1800` → `256×256` crop) | Full 7-node Graph in **`1.176s`** (`snaphu-py-mcf`, `residues=0`, exact range recovery `[12.74, 13.11] mm`, `1,000` PS GeoJSON points) |
+| **Mount Etna 2018 Eruption Real Wrapped Phase** (`20181222_20181228`, `400×500` px) | Baran–Goldstein **`1,939 → 979` residues (`49.5%` drop)**; masked `snaphu-py-mcf` vs COMET-LiCSAR: **`r = 0.9996`, `RMSE = 0.172 rad (0.76 mm)`** over `138,437` high-coh px |
+| **Mount Etna 2026 Real Closed Triangle + DEM** (`20261018–20261030`, `400×500` px) | Baran–Goldstein **`5,495 → 100` residues (`98.2%` drop)**; `snaphu-py-mcf`: **`r = 0.9956`, `RMSE = 0.167 rad (0.74 mm)`**; triangle closure **`passed=True` (`RMS = 0.232 rad`, `0.282%` bad)**; Doin DEM std **`1.648 → 1.137 rad`** |
 
 ## Benchmarks & Standards Alignment
 | Stage | Reference Standard |

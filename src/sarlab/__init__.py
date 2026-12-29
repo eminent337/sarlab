@@ -19,6 +19,7 @@ from .io import (
     load_gacos_ztd,
     parse_s1_annotation_xml,
     read,
+    read_interferogram,
     write_geojson,
     write_geotiff,
 )
@@ -53,7 +54,7 @@ from .types import (
     VectorProduct,
 )
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 
 __all__ = [
     "__version__",
@@ -95,6 +96,7 @@ __all__ = [
     "probe_tops_backends",
     "ps_extract",
     "read",
+    "read_interferogram",
     "s1_burst_subset",
     "sbas_invert",
     "speckle_filter",

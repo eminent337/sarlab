@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -24,6 +25,9 @@ def interferogram(
     reference: RasterProduct,
     secondary: Optional[RasterProduct] = None,
     coherence_window: int = 5,
+    *,
+    coherence: Optional[RasterProduct] = None,
+    strict: bool = False,
 ) -> RasterProduct:
     """Compute wrapped phase ``[-π, π]`` and coherence ``γ`` (complex ``S1·S2*`` or real)."""
     from scipy import ndimage
@@ -46,6 +50,8 @@ def interferogram(
         has_pair = False
 
     coherence_source = "phasor_window"
+    velocity_rewrap_warning = False
+    warning_msg: Optional[str] = None
     if has_pair and a2 is not None:
         if np.iscomplexobj(a1) or np.iscomplexobj(a2):
             c1 = np.asarray(a1, dtype=np.complex128)
@@ -82,6 +88,28 @@ def interferogram(
     else:
         r1 = np.asarray(a1, dtype=np.float64)
         valid = np.isfinite(r1)
+        unit_text = str(reference.units or "").strip().lower()
+        unit_attr = str(reference.metadata.get("unit_attr") or "").strip().lower()
+        dataset_name = str(reference.metadata.get("dataset") or "").strip().lower()
+        path_low = str(reference.product_path or "").strip().lower()
+        looks_like_velocity = (
+            "yr" in unit_text
+            or "yr" in unit_attr
+            or dataset_name == "velocity"
+            or "vlos" in path_low
+            or "velocity" in path_low
+        )
+        if looks_like_velocity:
+            warning_msg = (
+                "Input appears to be a velocity/displacement product, not complex SLCs or wrapped phase; "
+                "rewrapping it produces synthetic fringes. Pass two complex SLCs to interferogram(slc1, slc2) "
+                "or load real wrapped phase via sarlab.read_interferogram(phase_path, coherence_path)."
+            )
+            if strict:
+                raise ValueError(warning_msg)
+            warnings.warn(warning_msg, UserWarning, stacklevel=2)
+            velocity_rewrap_warning = True
+
         wl = float(reference.s1_metadata.get("wavelength_m") or SENTINEL1_WAVELENGTH_M)
         scale = (4.0 * np.pi) / wl
         rng = float(np.nanpercentile(np.abs(r1), 98)) if valid.any() else 1.0
@@ -102,20 +130,34 @@ def interferogram(
             coherence_source = "phasor_window"
         mode = "single_raster_rewrap"
 
+    if coherence is not None:
+        coh_arg = align_to_grid(coherence, reference).astype(np.float64)
+        coh_fin = np.isfinite(coh_arg)
+        if coh_fin.any() and float(np.nanmax(coh_arg[coh_fin])) > 1.01:
+            coh_arg = coh_arg / 255.0
+        coh = np.clip(coh_arg, 0.0, 1.0)
+        coherence_source = "argument"
+
     phase = np.asarray(phase, dtype=np.float64)
     phase[~valid] = np.nan
     coh[~valid] = np.nan
     mean_coh = round(float(np.nanmean(coh)), 4) if valid.any() else 0.0
+    extra_meta: Dict[str, Any] = {
+        "engine": "sarlab-insar",
+        "mode": mode,
+        "coherence_source": coherence_source,
+        "mean_coherence": mean_coh,
+        "stats": array_stats(phase),
+    }
+    if velocity_rewrap_warning and warning_msg is not None:
+        extra_meta["velocity_rewrap_warning"] = True
+        extra_meta["warning"] = warning_msg
     return reference.with_array(
         phase,
         units="rad",
         coherence=coh,
         keep_reference=False,
-        engine="sarlab-insar",
-        mode=mode,
-        coherence_source=coherence_source,
-        mean_coherence=mean_coh,
-        stats=array_stats(phase),
+        **extra_meta,
     )
 
 
@@ -263,6 +305,7 @@ def phase_unwrap(
     max_iterations: int = 40,
     tolerance: float = 1e-4,
     nlooks: float = 5.0,
+    cost: str = "smooth",
 ) -> RasterProduct:
     """Unwrap phase via pure-C Stanford ``snaphu`` MCF or Coherence-Weighted PCG."""
     raw = np.asarray(ifg.array, dtype=np.float64)
@@ -280,6 +323,7 @@ def phase_unwrap(
         else np.ones_like(wrapped)
     )
     unwrap_mode = mode.strip().lower()
+    snaphu_cost = str(cost or "smooth").strip().lower()
     pcg_iters = 0
     used_snaphu = False
 
@@ -287,13 +331,14 @@ def phase_unwrap(
         try:
             import snaphu as _snaphu  # type: ignore
 
-            igram_c64 = np.exp(1j * wrapped).astype(np.complex64)
+            igram_c64 = np.where(valid, np.exp(1j * wrapped), 0.0).astype(np.complex64)
             corr_f32 = np.clip(coh_arr, 1e-3, 1.0).astype(np.float32)
             unw_raw, _conn = _snaphu.unwrap(
                 igram_c64,
                 corr_f32,
                 nlooks=float(nlooks),
-                cost="smooth",
+                cost=snaphu_cost,
+                mask=valid,
             )
             unwrapped = np.asarray(unw_raw, dtype=np.float64)
             engine = "snaphu-py-mcf"
@@ -381,16 +426,21 @@ def phase_unwrap(
         units = "rad"
 
     out_arr[~out_valid] = np.nan
+    unw_meta: Dict[str, Any] = {
+        "engine": engine,
+        "total_residues": total_res,
+        "positive_residues": pos_res,
+        "negative_residues": neg_res,
+        "pcg_iterations": pcg_iters,
+        "congruent": bool(congruence or used_snaphu),
+        "stats": array_stats(out_arr),
+    }
+    if used_snaphu:
+        unw_meta["snaphu_cost"] = snaphu_cost
     return ifg.with_array(
         out_arr,
         units=units,
-        engine=engine,
-        total_residues=total_res,
-        positive_residues=pos_res,
-        negative_residues=neg_res,
-        pcg_iterations=pcg_iters,
-        congruent=bool(congruence or used_snaphu),
-        stats=array_stats(out_arr),
+        **unw_meta,
     )
 
 
@@ -399,6 +449,8 @@ def loop_closure_check(
     ifg23: RasterProduct,
     ifg13: RasterProduct,
     tolerance_rad: float = 1.5,
+    *,
+    remove_offset: bool = True,
 ) -> RasterProduct:
     """LiCSBAS / MintPy triangle loop-closure QA: ``φ12 + φ23 − φ13 = 2πk``."""
     p12 = np.asarray(ifg12.array, dtype=np.float64)
@@ -410,8 +462,11 @@ def loop_closure_check(
         p12, p23, p13 = p12 * sc, p23 * sc, p13 * sc
 
     valid = np.isfinite(p12) & np.isfinite(p23) & np.isfinite(p13)
+    raw_closure = np.full_like(p12, np.nan)
+    raw_closure[valid] = p12[valid] + p23[valid] - p13[valid]
+    ref_offset = float(np.median(raw_closure[valid])) if (remove_offset and valid.any()) else 0.0
     closure = np.full_like(p12, np.nan)
-    closure[valid] = p12[valid] + p23[valid] - p13[valid]
+    closure[valid] = raw_closure[valid] - ref_offset
     n_cyc = np.rint(np.nan_to_num(closure, nan=0.0) / (2.0 * np.pi))
     bad = valid & ((np.abs(n_cyc) >= 1.0) | (np.abs(closure) > float(tolerance_rad)))
     vc, bc = int(np.sum(valid)), int(np.sum(bad))
@@ -422,6 +477,8 @@ def loop_closure_check(
         units="rad",
         engine="sarlab-loop-closure",
         rms_closure_rad=rms,
+        reference_offset_rad=round(ref_offset, 6),
+        offset_removed=bool(remove_offset),
         nonzero_ambiguity_pixels=bc,
         nonzero_ambiguity_pct=pct,
         passed=bool(pct < 5.0),
@@ -505,6 +562,9 @@ def atmospheric_correction(
     dem_corr = None
     used_dem = False
     method_applied = "linear_ramp"
+    explicit_elevation = mode in ("doin_elevation", "phase_elevation", "elevation")
+    if explicit_elevation and dem is None:
+        raise ValueError("method='doin_elevation' requires a DEM RasterProduct.")
 
     if dem is not None and mode != "linear_ramp":
         dem_grid = align_to_grid(dem, product).astype(np.float64)
@@ -512,7 +572,7 @@ def atmospheric_correction(
         mask = valid & np.isfinite(dem_los)
         if int(np.sum(mask)) > 10 and float(np.std(dem_los[mask])) > 1e-9 and float(np.std(data[mask])) > 1e-9:
             dem_corr = float(abs(np.corrcoef(dem_los[mask], data[mask])[0, 1]))
-            if dem_corr >= float(corr_threshold):
+            if explicit_elevation or dem_corr >= float(corr_threshold):
                 d_flat = np.nan_to_num(dem_los, nan=0.0).ravel()
                 for o in range(1, max(1, min(3, int(poly_order))) + 1):
                     cols.append(d_flat ** o)

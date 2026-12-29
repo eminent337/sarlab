@@ -389,3 +389,112 @@ def test_atmospheric_correction_preserves_inverted_velocity_unless_forced() -> N
     assert explicit.metadata["method_applied"] == "linear_ramp"
     assert explicit.metadata["is_detrended_residual"] is True
 
+
+def test_read_interferogram_uint8_coherence_zero_nodata_and_bounds(tmp_path: Path) -> None:
+    h, w = 40, 40
+    yy, xx = np.mgrid[0:h, 0:w]
+    phase = np.angle(np.exp(1j * (0.25 * xx - 0.15 * yy))).astype(np.float32)
+    phase[:6, :] = 0.0  # LiCSAR ocean/border convention (nodata=None, zero=masked)
+    coh_u8 = np.clip(np.round((0.35 + 0.55 * (yy / (h - 1))) * 255.0), 0, 255).astype(np.uint8)
+
+    tf = from_origin(14.0, 38.0, 0.01, 0.01)
+    pha_path = tmp_path / "pair.geo.diff_unfiltered_pha.tif"
+    coh_path = tmp_path / "pair.geo.cc.tif"
+    with rasterio.open(pha_path, "w", driver="GTiff", height=h, width=w, count=1, dtype="float32", crs="EPSG:4326", transform=tf) as dst:
+        dst.write(phase, 1)
+    with rasterio.open(coh_path, "w", driver="GTiff", height=h, width=w, count=1, dtype="uint8", crs="EPSG:4326", transform=tf) as dst:
+        dst.write(coh_u8, 1)
+
+    # Full read masks 0.0 to NaN and auto-scales uint8 coherence into [0, 1]
+    full = sar.read_interferogram(pha_path, coh_path)
+    assert full.units == "rad"
+    assert full.metadata["mode"] == "wrapped_phase_file"
+    assert full.metadata["coherence_source"] == "file"
+    assert full.metadata["coherence_scaled_from_uint8"] is True
+    assert np.all(np.isnan(full.array[:6, :]))
+    assert full.coherence is not None
+    assert np.all(np.isnan(full.coherence[:6, :]))
+    assert 0.35 <= float(np.nanmin(full.coherence)) <= 0.50
+    assert float(np.nanmax(full.coherence)) <= 1.0
+
+    # Windowed bounds read crops accurately
+    cropped = sar.read_interferogram(pha_path, coh_path, bounds=(14.1, 37.7, 14.3, 37.9))
+    assert cropped.shape == (20, 20)
+    assert cropped.coherence is not None and cropped.coherence.shape == (20, 20)
+
+
+def test_interferogram_warns_and_blocks_velocity_rewrap() -> None:
+    vel = sar.RasterProduct(
+        array=np.full((16, 16), -12.5, dtype=np.float64),
+        units="mm/yr",
+        metadata={"dataset": "velocity", "unit_attr": "mm/yr"},
+        product_path="124D_05166_242921.geo.vlos_eur.tif",
+    )
+    with pytest.warns(UserWarning, match="velocity/displacement product"):
+        rewrapped = sar.interferogram(vel)
+    assert rewrapped.metadata["velocity_rewrap_warning"] is True
+    assert "warning" in rewrapped.metadata
+
+    with pytest.raises(ValueError, match="velocity/displacement product"):
+        sar.interferogram(vel, strict=True)
+
+
+def test_phase_unwrap_snaphu_mask_and_cost_defo() -> None:
+    if not sar.probe_tops_backends()["snaphu"]:
+        pytest.skip("snaphu not installed")
+
+    yy, xx = np.mgrid[0:64, 0:64]
+    true_phase = -6.0 * np.exp(-(((xx - 34) ** 2 + (yy - 34) ** 2) / (2 * 9.0 ** 2)))
+    wrapped = np.angle(np.exp(1j * true_phase))
+    wrapped[:10, :] = np.nan
+    wrapped[:, :8] = np.nan
+    coh = np.full((64, 64), 0.90, dtype=np.float64)
+    coh[:10, :] = np.nan
+    coh[:, :8] = np.nan
+    ifg = sar.RasterProduct(array=wrapped, coherence=coh, units="rad")
+
+    unw = sar.phase_unwrap(ifg, mode="snaphu", cost="defo", output_units="rad")
+    assert unw.metadata["engine"] == "snaphu-py-mcf"
+    assert unw.metadata["snaphu_cost"] == "defo"
+    assert np.all(np.isnan(unw.array[:10, :]))
+    assert np.all(np.isnan(unw.array[:, :8]))
+    valid = np.isfinite(unw.array)
+    diff = (unw.array[valid] - np.median(unw.array[valid])) - (true_phase[valid] - np.median(true_phase[valid]))
+    assert float(np.max(np.abs(diff))) < 0.05
+
+
+def test_loop_closure_check_removes_constant_reference_offsets() -> None:
+    p12 = sar.RasterProduct(array=np.full((32, 32), 1.0 + 1.65), units="rad")
+    p23 = sar.RasterProduct(array=np.full((32, 32), -0.4 - 0.90), units="rad")
+    p13 = sar.RasterProduct(array=np.full((32, 32), 0.6), units="rad")
+
+    lc_ok = sar.loop_closure_check(p12, p23, p13, remove_offset=True)
+    assert lc_ok.metadata["passed"] is True
+    assert lc_ok.metadata["offset_removed"] is True
+    assert lc_ok.metadata["reference_offset_rad"] == pytest.approx(0.75, abs=1e-4)
+    assert lc_ok.metadata["nonzero_ambiguity_pixels"] == 0
+
+    # Localized 2π unwrapping jump is still caught accurately
+    p13_jump = np.full((32, 32), 0.6)
+    p13_jump[8:24, 8:24] += 2.0 * np.pi
+    lc_bad = sar.loop_closure_check(p12, p23, sar.RasterProduct(array=p13_jump, units="rad"), remove_offset=True)
+    assert lc_bad.metadata["nonzero_ambiguity_pixels"] == 256
+    assert lc_bad.metadata["passed"] is False
+
+
+def test_atmospheric_correction_honors_explicit_doin_elevation() -> None:
+    yy, xx = np.mgrid[0:32, 0:32]
+    # Low linear correlation between phase and DEM (< 0.3), yet explicit doin_elevation must still fit DEM
+    rng = np.random.default_rng(123)
+    dem = 1000.0 * np.exp(-(((xx - 16) ** 2 + (yy - 16) ** 2) / 180.0))
+    phase = rng.normal(0.0, 1.0, size=(32, 32)) + 0.0001 * dem
+    prod = sar.RasterProduct(array=phase, units="rad")
+
+    with pytest.raises(ValueError, match="requires a DEM"):
+        sar.atmospheric_correction(prod, dem=None, method="doin_elevation")
+
+    res = sar.atmospheric_correction(prod, dem=sar.RasterProduct(array=dem, units="m"), method="doin_elevation")
+    assert res.metadata["used_dem"] is True
+    assert res.metadata["method_applied"] == "phase_elevation_and_ramp"
+
+
