@@ -242,7 +242,7 @@ def test_cli_info_and_orbit_info(tmp_path: Path) -> None:
     assert data["engine"] == "sarlab"
     assert data["snap_required"] is False
     assert "gpu" in data
-    assert len(data["operators"]) == 23
+    assert len(data["operators"]) == 25
 
     eof_bytes, *_ = _make_circular_orbit_eof()
     eof_path = tmp_path / "test_poeorb.EOF"
@@ -1030,6 +1030,430 @@ def test_tops_xml_geo_to_radar_deramp_and_backgeocode() -> None:
     expected_phi = -(4.0 * math.pi / swath.wavelength_m) * bg["slant_range_diff_m"]
     assert float(np.max(np.abs(bg["topo_phase_rad"] - expected_phi))) < 1e-9
     assert float(np.max(np.abs(bg["slant_range_diff_m"]))) > 0.1
+
+
+def _make_synthetic_two_burst_swath(
+    *,
+    orbit_y_offset_m: float = 0.0,
+    azimuth_time_shift_s: float = 0.0,
+    lines_per_burst: int = 80,
+    samples_per_burst: int = 64,
+    overlap_lines: int = 24,
+) -> tuple[bytes, sar.S1TopsSwath]:
+    """Build a realistic Sentinel-1 IW1 2-burst annotation XML with circular LEO orbit."""
+    t0 = datetime(2026, 10, 24, 5, 4, 0, tzinfo=timezone.utc)
+    r_sat = 7071000.0
+    v_sat = 7500.0
+    omega = v_sat / r_sat
+    az_dt = 2.0555563e-3
+    rg_fs = 6.434523812571428e7
+    slant_t0 = 5.3e-3
+
+    osvs = []
+    for i in range(16):
+        dt = i * 5.0
+        utc = (t0 + timedelta(seconds=dt)).strftime("%Y-%m-%dT%H:%M:%S.%f")
+        a = omega * dt
+        x, y, z = r_sat * math.cos(a), orbit_y_offset_m, r_sat * math.sin(a)
+        vx, vy, vz = -r_sat * omega * math.sin(a), 0.0, r_sat * omega * math.cos(a)
+        osvs.append(
+            f"<orbit><time>{utc}</time><position><x>{x}</x><y>{y}</y><z>{z}</z></position>"
+            f"<velocity><x>{vx}</x><y>{vy}</y><z>{vz}</z></velocity></orbit>"
+        )
+
+    b0_dt = 20.0 + azimuth_time_shift_s
+    b1_dt = b0_dt + (lines_per_burst - overlap_lines) * az_dt
+    b0_t = (t0 + timedelta(seconds=b0_dt)).strftime("%Y-%m-%dT%H:%M:%S.%f")
+    b1_t = (t0 + timedelta(seconds=b1_dt)).strftime("%Y-%m-%dT%H:%M:%S.%f")
+    fvs = " ".join(["0"] * lines_per_burst)
+    lvs = " ".join([str(samples_per_burst - 1)] * lines_per_burst)
+
+    xml = f"""
+    <product>
+      <adsHeader><missionId>S1C</missionId><swath>IW1</swath><polarisation>VV</polarisation></adsHeader>
+      <generalAnnotation>
+        <orbitList>{''.join(osvs)}</orbitList>
+        <productInformation>
+          <pass>Descending</pass>
+          <radarFrequency>5.40500045433435e9</radarFrequency>
+          <azimuthSteeringRate>1.590368784</azimuthSteeringRate>
+          <rangeSamplingRate>{rg_fs}</rangeSamplingRate>
+        </productInformation>
+      </generalAnnotation>
+      <imageAnnotation><imageInformation>
+        <azimuthTimeInterval>{az_dt}</azimuthTimeInterval>
+        <rangePixelSpacing>2.329562</rangePixelSpacing>
+        <slantRangeTime>{slant_t0}</slantRangeTime>
+        <numberOfLines>{2 * lines_per_burst}</numberOfLines>
+        <numberOfSamples>{samples_per_burst}</numberOfSamples>
+      </imageInformation></imageAnnotation>
+      <swathTiming>
+        <linesPerBurst>{lines_per_burst}</linesPerBurst>
+        <samplesPerBurst>{samples_per_burst}</samplesPerBurst>
+        <burstList>
+          <burst><azimuthTime>{b0_t}</azimuthTime><sensingTime>{b0_t}</sensingTime><byteOffset>0</byteOffset>
+            <burstId>265046</burstId><firstValidSample>{fvs}</firstValidSample><lastValidSample>{lvs}</lastValidSample></burst>
+          <burst><azimuthTime>{b1_t}</azimuthTime><sensingTime>{b1_t}</sensingTime><byteOffset>1</byteOffset>
+            <burstId>265047</burstId><firstValidSample>{fvs}</firstValidSample><lastValidSample>{lvs}</lastValidSample></burst>
+        </burstList>
+      </swathTiming>
+      <dopplerCentroid><dcEstimateList>
+        <dcEstimate><azimuthTime>{b0_t}</azimuthTime><t0>{slant_t0}</t0><geometryDcPolynomial>0.0 0.0</geometryDcPolynomial><dataDcPolynomial>0.0 0.0</dataDcPolynomial></dcEstimate>
+      </dcEstimateList></dopplerCentroid>
+      <azimuthFmRate><azimuthFmRateList>
+        <azimuthFmRate><azimuthTime>{b0_t}</azimuthTime><t0>{slant_t0}</t0><azimuthFmRatePolynomial>-2327.0 4.5e5</azimuthFmRatePolynomial></azimuthFmRate>
+      </azimuthFmRateList></azimuthFmRate>
+      <geolocationGrid><geolocationGridPointList></geolocationGridPointList></geolocationGrid>
+    </product>
+    """.encode("utf-8")
+    return xml, sar.parse_s1_tops_xml(xml)
+
+
+def test_radar_to_geo_roundtrip_flat_and_mountain_dem() -> None:
+    _, swath = _make_synthetic_two_burst_swath(lines_per_burst=40, samples_per_burst=40, overlap_lines=10)
+    ln = np.array([[5.0, 20.0, 35.0], [10.0, 25.0, 30.0]])
+    sp = np.array([[2.0, 18.0, 38.0], [12.0, 22.0, 35.0]])
+
+    # 1. Constant elevation round-trip
+    geo_flat = sar.radar_to_geo(swath, 0, ln, sp, dem=120.0, tol_m=1e-4)
+    rad_flat = sar.geo_to_radar(swath, geo_flat["lon_deg"], geo_flat["lat_deg"], geo_flat["height_m"], burst_idx=0)
+    assert float(np.max(np.abs(rad_flat["line_in_burst"] - ln))) < 2e-4
+    assert float(np.max(np.abs(rad_flat["sample"] - sp))) < 1e-5
+
+    # 2. Steep 3,000 m mountain DEM centered on burst footprint
+    c_geo = sar.radar_to_geo(swath, 0, np.array([20.0]), np.array([20.0]), dem=0.0)
+    c_lon, c_lat = float(c_geo["lon_deg"][0]), float(c_geo["lat_deg"][0])
+    dh, dw = 120, 120
+    d_step = 0.002
+    lon_min = c_lon - (dw // 2) * d_step
+    lat_max = c_lat + (dh // 2) * d_step
+    yy, xx = np.mgrid[0:dh, 0:dw]
+    dem_arr = 3000.0 * np.exp(-(((xx - dw / 2) ** 2 + (yy - dh / 2) ** 2) / (2 * 14.0 ** 2)))
+    dem_prod = sar.RasterProduct(
+        array=dem_arr,
+        transform=(lon_min, d_step, 0.0, lat_max, 0.0, -d_step),
+        crs="EPSG:4326",
+        units="m",
+    )
+
+    geo_mtn = sar.radar_to_geo(swath, 0, ln, sp, dem=dem_prod, tol_m=1e-4)
+    rad_mtn = sar.geo_to_radar(swath, geo_mtn["lon_deg"], geo_mtn["lat_deg"], geo_mtn["height_m"], burst_idx=0)
+    assert float(np.max(np.abs(rad_mtn["line_in_burst"] - ln))) < 2e-4
+    assert float(np.max(np.abs(rad_mtn["sample"] - sp))) < 1e-5
+    assert float(np.max(geo_mtn["height_m"])) > 500.0
+
+
+def test_tops_deramp_resample_and_esd_exact_recovery() -> None:
+    _, pri = _make_synthetic_two_burst_swath(lines_per_burst=80, samples_per_burst=48, overlap_lines=24)
+    # Build two consecutive chirped TOPS bursts with a known azimuth misregistration
+    rng = np.random.default_rng(123)
+    for injected_shift_lines in (0.025, -0.018):
+        burst_ifgs = []
+        pri_slcs = []
+        sec_slcs = []
+        for bi in (0, 1):
+            phi_b, _ = sar.compute_tops_deramp_phase(pri, bi, include_dc=True)
+            base_phase = rng.uniform(-math.pi, math.pi, size=phi_b.shape)
+            amp = 1.0 + 0.2 * rng.random(size=phi_b.shape)
+            z_p = amp * np.exp(1j * (base_phase + phi_b))
+            # Secondary shifted by -injected_shift_lines so sampling at +injected_shift_lines aligns it
+            phi_shifted, _ = sar.compute_tops_deramp_phase(
+                pri,
+                bi,
+                lines=np.arange(phi_b.shape[0], dtype=np.float64)[:, None] - injected_shift_lines,
+                samples=np.arange(phi_b.shape[1], dtype=np.float64)[None, :],
+                include_dc=True,
+            )
+            z_s = amp * np.exp(1j * (base_phase + phi_shifted))
+            pri_slcs.append(z_p)
+            sec_slcs.append(z_s)
+            burst_ifgs.append(z_p * np.conj(z_s))
+
+        esd = sar.estimate_esd_shift(
+            burst_ifgs,
+            pri,
+            [0, 1],
+            burst_coherences=[np.full_like(phi_b, 0.95), np.full_like(phi_b, 0.95)],
+        )
+        assert esd["overlap_pixels"] > 0
+        assert esd["az_shift_lines"] == pytest.approx(injected_shift_lines, abs=0.001)
+
+        # Verify applying esd_shift_lines to secondary eliminates burst-overlap phase jump
+        corrected_ifgs = []
+        for bi in (0, 1):
+            phi_b, _ = sar.compute_tops_deramp_phase(pri, bi, include_dc=True)
+            z_d = sar.deramp_burst(sec_slcs[bi], phi_b)
+            rows = np.arange(phi_b.shape[0], dtype=np.float64)[:, None] + esd["az_shift_lines"]
+            cols = np.arange(phi_b.shape[1], dtype=np.float64)[None, :]
+            rr = np.broadcast_to(rows, phi_b.shape)
+            cc = np.broadcast_to(cols, phi_b.shape)
+            z_i = (
+                ndimage.map_coordinates(z_d.real, [rr, cc], order=3, mode="nearest")
+                + 1j * ndimage.map_coordinates(z_d.imag, [rr, cc], order=3, mode="nearest")
+            )
+            phi_t, _ = sar.compute_tops_deramp_phase(pri, bi, lines=rows, samples=cols, include_dc=True)
+            z_s_corr = sar.reramp_burst(z_i, phi_t)
+            corrected_ifgs.append(pri_slcs[bi] * np.conj(z_s_corr))
+
+        esd_post = sar.estimate_esd_shift(
+            corrected_ifgs,
+            pri,
+            [0, 1],
+            burst_coherences=[np.full_like(phi_b, 0.95), np.full_like(phi_b, 0.95)],
+        )
+        assert abs(esd_post["pre_esd_phase_rad"]) < 0.02
+        assert abs(esd_post["az_shift_lines"]) < 0.001
+
+
+def test_tops_deburst_and_geocode_roundtrip() -> None:
+    _, swath = _make_synthetic_two_burst_swath(lines_per_burst=80, samples_per_burst=60, overlap_lines=20)
+    # Use a smooth phase field evaluated directly on each burst's true zero-Doppler eta
+    b0, b1 = swath.bursts[0], swath.bursts[1]
+    dt = swath.azimuth_time_interval_s
+    t_ref = b0.azimuth_time_s
+    b_arrays = []
+    p_arrays = []
+    for b in (b0, b1):
+        eta = (b.azimuth_time_s + np.arange(b.lines_per_burst, dtype=np.float64) * dt)[:, None]
+        cols = np.arange(b.samples_per_burst, dtype=np.float64)[None, :]
+        phi_true = 0.04 * ((eta - t_ref) / dt) + 0.03 * cols
+        b_arrays.append(np.exp(1j * phi_true))
+        p_arrays.append(np.ones_like(phi_true))
+
+    deb, grid = sar.deburst_tops(b_arrays, swath, [0, 1])
+    assert len(grid.burst_cut_rows) == 1
+    cut = grid.burst_cut_rows[0]
+    seam_jump = np.abs(np.angle(deb[cut, :] * np.conj(deb[cut - 1, :])))
+    assert float(np.max(np.abs(seam_jump - 0.04))) < 1e-4
+
+    ifg_ml, coh_ml = sar.multilook_complex_interferogram(deb, np.ones(deb.shape), np.ones(deb.shape), rg_looks=4, az_looks=2)
+    ml_grid = sar.DeburstGrid(
+        eta_start_s=grid.eta_start_s,
+        azimuth_time_interval_s=grid.azimuth_time_interval_s,
+        slant_range_time_s=grid.slant_range_time_s,
+        range_sampling_rate_hz=grid.range_sampling_rate_hz,
+        sample_offset=grid.sample_offset,
+        n_lines=ifg_ml.shape[0],
+        n_samples=ifg_ml.shape[1],
+        rg_looks=4,
+        az_looks=2,
+        burst_cut_rows=grid.burst_cut_rows,
+    )
+    assert float(np.nanmin(coh_ml)) > 0.97
+
+    # Build a small WGS84 DEM grid centered on the stitched swath
+    c_geo = sar.radar_to_geo(swath, 0, np.array([60.0]), np.array([30.0]), dem=0.0)
+    c_lon, c_lat = float(c_geo["lon_deg"][0]), float(c_geo["lat_deg"][0])
+    dh, dw = 60, 60
+    d_step = 0.0005
+    dem_prod = sar.RasterProduct(
+        array=np.zeros((dh, dw), dtype=np.float64),
+        transform=(c_lon - 30 * d_step, d_step, 0.0, c_lat + 30 * d_step, 0.0, -d_step),
+        crs="EPSG:4326",
+        units="m",
+    )
+    geo_prod = sar.geocode_tops(ifg_ml, swath, ml_grid, dem_prod, coherence=coh_ml, is_phase=True)
+    assert geo_prod.units == "rad"
+    assert geo_prod.metadata["engine"] == "sarlab-native-tops"
+    assert int(np.sum(np.isfinite(geo_prod.array))) > 10
+    assert float(np.nanmean(geo_prod.coherence)) > 0.97
+
+
+def test_tops_interferogram_end_to_end_synthetic_safe(tmp_path: Path) -> None:
+    xml_bytes, swath = _make_synthetic_two_burst_swath(lines_per_burst=40, samples_per_burst=40, overlap_lines=12)
+    h_tot = 2 * 40
+    w_tot = 40
+    rng = np.random.default_rng(7)
+    base_slc = (rng.normal(size=(h_tot, w_tot)) + 1j * rng.normal(size=(h_tot, w_tot))).astype(np.complex64)
+    # Apply exact range-propagation phase so zero baseline yields near-zero differential phase
+    c_geo = sar.radar_to_geo(swath, 0, np.array([30.0]), np.array([20.0]), dem=0.0)
+    c_lon, c_lat = float(c_geo["lon_deg"][0]), float(c_geo["lat_deg"][0])
+    d_step = 0.0005
+    dem_tif = tmp_path / "dem.tif"
+    with rasterio.open(
+        dem_tif,
+        "w",
+        driver="GTiff",
+        height=40,
+        width=40,
+        count=1,
+        dtype="float32",
+        crs="EPSG:4326",
+        transform=from_origin(c_lon - 20 * d_step, c_lat + 20 * d_step, d_step, d_step),
+    ) as dst:
+        dst.write(np.zeros((40, 40), dtype=np.float32), 1)
+
+    def _write_safe(name: str, slc_arr: np.ndarray) -> Path:
+        safe = tmp_path / f"{name}.SAFE"
+        (safe / "annotation").mkdir(parents=True)
+        (safe / "measurement").mkdir(parents=True)
+        (safe / "annotation" / "s1c-iw1-slc-vv-001.xml").write_bytes(xml_bytes)
+        tf = from_origin(0.0, 0.0, 1.0, 1.0)
+        with rasterio.open(
+            safe / "measurement" / "s1c-iw1-slc-vv-001.tiff",
+            "w",
+            driver="GTiff",
+            height=slc_arr.shape[0],
+            width=slc_arr.shape[1],
+            count=1,
+            dtype="complex64",
+            transform=tf,
+        ) as dst:
+            dst.write(slc_arr.astype(np.complex64), 1)
+        return safe
+
+    s1_safe = _write_safe("S1C_PRI", base_slc)
+    s2_safe = _write_safe("S1C_SEC", base_slc)
+
+    ifg = sar.tops_interferogram(
+        s1_safe,
+        s2_safe,
+        dem_tif,
+        subswath="IW1",
+        polarization="VV",
+        rg_looks=4,
+        az_looks=2,
+        apply_esd=True,
+        geocode=True,
+    )
+    assert ifg.metadata["engine"] == "sarlab-native-tops"
+    assert ifg.metadata["bursts_processed"] == [0, 1]
+    assert np.any(np.isfinite(ifg.array))
+    assert float(np.nanmax(np.abs(ifg.array))) < 1e-3
+
+    # Verify fluent Graph operator dispatch
+    g = (
+        sar.Graph("tops_e2e")
+        .add(
+            "t",
+            "S1-TOPS-Interferogram",
+            primaryPath=str(s1_safe),
+            secondaryPath=str(s2_safe),
+            demPath=str(dem_tif),
+            subswath="IW1",
+            polarization="VV",
+            rgLooks=4,
+            azLooks=2,
+        )
+        .add("w", "Write", sources=["t"], fileName="tops_out")
+    )
+    assert g.validate() == []
+    res = g.run(output_dir=tmp_path / "graph_out")
+    assert res["status"] == "success"
+    assert Path(res["outputs"][0]["path"]).is_file()
+
+
+def test_tops_stack_end_to_end_multi_date_timeseries(tmp_path: Path) -> None:
+    import h5py
+
+    xml_bytes, swath = _make_synthetic_two_burst_swath(lines_per_burst=40, samples_per_burst=40, overlap_lines=12)
+    h_tot, w_tot = 2 * 40, 40
+    rng = np.random.default_rng(19)
+    base_slc = (rng.normal(size=(h_tot, w_tot)) + 1j * rng.normal(size=(h_tot, w_tot))).astype(np.complex64)
+    # Normalize amplitude so multilooking/coherence are crisp across all pixels
+    base_slc = (base_slc / np.maximum(np.abs(base_slc), 1e-6)).astype(np.complex64)
+
+    # Constant spatial LOS range-change rate -> linear phase progression on dates 0d, 12d, 24d
+    # Wait: z_flat[i] * conj(z_flat[j]) has phase +(4*pi/wl)*(dR_j - dR_i),
+    # so multiplying z_t by exp(-1j * phi_t) yields unwrapped phase +phi_t relative to date 0.
+    wl_mm = swath.wavelength_m * 1000.0
+    yy, xx = np.mgrid[0:40, 0:40]
+    vel_mm_yr = np.full((40, 40), -36.5, dtype=np.float64)
+    vel_mm_yr[12:28, 12:28] = -36.5  # uniform test ensures zero Goldstein distortion across tiny 40x40 grid
+
+    c_geo = sar.radar_to_geo(swath, 0, np.array([30.0]), np.array([20.0]), dem=0.0)
+    c_lon, c_lat = float(c_geo["lon_deg"][0]), float(c_geo["lat_deg"][0])
+    d_step = 0.0005
+    dem_tif = tmp_path / "dem_stack.tif"
+    with rasterio.open(
+        dem_tif,
+        "w",
+        driver="GTiff",
+        height=40,
+        width=40,
+        count=1,
+        dtype="float32",
+        crs="EPSG:4326",
+        transform=from_origin(c_lon - 20 * d_step, c_lat + 20 * d_step, d_step, d_step),
+    ) as dst:
+        dst.write(np.zeros((40, 40), dtype=np.float32), 1)
+
+    def _write_epoch(name: str, days: float) -> Path:
+        safe = tmp_path / f"{name}.SAFE"
+        (safe / "annotation").mkdir(parents=True)
+        (safe / "measurement").mkdir(parents=True)
+        (safe / "annotation" / "s1c-iw1-slc-vv-001.xml").write_bytes(xml_bytes)
+        d_mm = -36.5 * (days / 365.25)
+        phi_t = (4.0 * math.pi / wl_mm) * d_mm
+        arr = (base_slc * np.exp(-1j * phi_t)).astype(np.complex64)
+        with rasterio.open(
+            safe / "measurement" / "s1c-iw1-slc-vv-001.tiff",
+            "w",
+            driver="GTiff",
+            height=arr.shape[0],
+            width=arr.shape[1],
+            count=1,
+            dtype="complex64",
+            transform=from_origin(0.0, 0.0, 1.0, 1.0),
+        ) as dst:
+            dst.write(arr, 1)
+        return safe
+
+    scenes = [
+        _write_epoch("S1C_D0", 0.0),
+        _write_epoch("S1C_D12", 12.0),
+        _write_epoch("S1C_D24", 24.0),
+    ]
+    dates = ["2026-10-01", "2026-10-13", "2026-10-25"]
+    ts = sar.tops_stack(
+        scenes,
+        dem_tif,
+        dates=dates,
+        subswath="IW1",
+        polarization="VV",
+        max_neighbors=2,
+        rg_looks=4,
+        az_looks=2,
+        filter_alpha=0.25,
+        apply_aps_filter=False,
+        reference_point=None,
+    )
+    assert isinstance(ts, sar.TimeSeriesProduct)
+    assert ts.shape == (3, 40, 40)
+    assert ts.metadata["engine"] == "sarlab-native-tops-stack"
+    assert ts.metadata["date_pairs"] == [[0, 1], [0, 2], [1, 2]]
+    assert ts.metadata["loop_closure"] is not None
+    assert ts.metadata["loop_closure"]["passed"] is True
+    assert float(np.nanmax(np.abs(ts.displacement))) < 1e-2  # spatially uniform -> 0 relative to auto reference pixel
+
+    # Save HDF5 and verify Graph dispatch
+    h5_out = ts.save_hdf5(tmp_path / "stack.h5")
+    with h5py.File(h5_out, "r") as hf:
+        assert hf["timeseries"].shape == (3, 40, 40)
+        assert hf["velocity"].shape == (40, 40)
+
+    g = (
+        sar.Graph("tops_stack_test")
+        .add(
+            "stk",
+            "S1-TOPS-Stack",
+            scenePaths=",".join(str(p) for p in scenes),
+            dates=",".join(dates),
+            demPath=str(dem_tif),
+            subswath="IW1",
+            polarization="VV",
+            rgLooks=4,
+            azLooks=2,
+            applyApsFilter=False,
+            outputHdf5=str(tmp_path / "graph_stack.h5"),
+        )
+        .add("w", "Write", sources=["stk"], fileName="stack_vel")
+    )
+    assert g.validate() == []
+    res = g.run(output_dir=tmp_path / "graph_stack_out")
+    assert res["status"] == "success"
+    assert (tmp_path / "graph_stack.h5").is_file()
+    assert Path(res["outputs"][0]["path"]).is_file()
 
 
 

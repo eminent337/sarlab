@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import List, Optional
 
-from . import insar, io, orbit
+from . import insar, io, orbit, tops_insar
 from .graph import Graph, capabilities
 
 
@@ -36,6 +36,37 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     p_orb = sub.add_parser("orbit-info", help="Inspect a Sentinel-1 POEORB/RESORB .EOF file.")
     p_orb.add_argument("eof", help="Path to .EOF orbit file.")
+
+    p_tops = sub.add_parser("tops-ifg", help="Generate a geocoded interferogram directly from raw S1 TOPS .SAFE/.SAFE.zip.")
+    p_tops.add_argument("primary", help="Primary Sentinel-1 SLC .SAFE or .SAFE.zip path.")
+    p_tops.add_argument("secondary", help="Secondary Sentinel-1 SLC .SAFE or .SAFE.zip path.")
+    p_tops.add_argument("--dem", required=True, help="DEM GeoTIFF path.")
+    p_tops.add_argument("-o", "--output", required=True, help="Output wrapped interferogram GeoTIFF.")
+    p_tops.add_argument("--subswath", default="IW1", help="Subswath (IW1, IW2, IW3).")
+    p_tops.add_argument("--pol", default="VV", help="Polarization (VV, VH, HH, HV).")
+    p_tops.add_argument("--pri-eof", default=None, help="Optional primary AUX_POEORB/RESORB .EOF file.")
+    p_tops.add_argument("--sec-eof", default=None, help="Optional secondary AUX_POEORB/RESORB .EOF file.")
+    p_tops.add_argument("--bounds", default=None, help="AOI bounds as west,south,east,north.")
+    p_tops.add_argument("--rg-looks", type=int, default=10, help="Range multilook factor.")
+    p_tops.add_argument("--az-looks", type=int, default=2, help="Azimuth multilook factor.")
+    p_tops.add_argument("--no-esd", action="store_true", help="Disable Enhanced Spectral Diversity refinement.")
+    p_tops.add_argument("--geoid-offset", type=float, default=0.0, help="Geoid-to-ellipsoid height offset in meters.")
+
+    p_stk = sub.add_parser("tops-stack", help="Run multi-date raw S1 TOPS .SAFE/.SAFE.zip stack -> HDF5 time series.")
+    p_stk.add_argument("scenes", nargs="+", help="List of Sentinel-1 SLC .SAFE or .SAFE.zip paths.")
+    p_stk.add_argument("--dem", required=True, help="DEM GeoTIFF path.")
+    p_stk.add_argument("-o", "--output", required=True, help="Output HDF5 time-series path (.h5).")
+    p_stk.add_argument("--velocity-out", default=None, help="Optional output velocity GeoTIFF path.")
+    p_stk.add_argument("--ps-out", default=None, help="Optional output PS points GeoJSON path.")
+    p_stk.add_argument("--subswath", default="IW1", help="Subswath (IW1, IW2, IW3).")
+    p_stk.add_argument("--pol", default="VV", help="Polarization (VV, VH, HH, HV).")
+    p_stk.add_argument("--bounds", default=None, help="AOI bounds as west,south,east,north.")
+    p_stk.add_argument("--max-neighbors", type=int, default=2, help="SBAS sequential neighbor depth.")
+    p_stk.add_argument("--rg-looks", type=int, default=10, help="Range multilook factor.")
+    p_stk.add_argument("--az-looks", type=int, default=2, help="Azimuth multilook factor.")
+    p_stk.add_argument("--no-esd", action="store_true", help="Disable Enhanced Spectral Diversity refinement.")
+    p_stk.add_argument("--no-aps", action="store_true", help="Disable spatiotemporal APS filtering.")
+    p_stk.add_argument("--geoid-offset", type=float, default=0.0, help="Geoid-to-ellipsoid height offset in meters.")
 
     args = parser.parse_args(argv)
 
@@ -87,6 +118,79 @@ def main(argv: Optional[List[str]] = None) -> int:
                 indent=2,
             )
         )
+        return 0
+
+    if args.command == "tops-ifg":
+        bounds_t = None
+        if args.bounds:
+            parts = [float(x.strip()) for x in str(args.bounds).split(",")]
+            if len(parts) == 4:
+                bounds_t = (parts[0], parts[1], parts[2], parts[3])
+        prod = tops_insar.tops_interferogram(
+            args.primary,
+            args.secondary,
+            args.dem,
+            subswath=args.subswath,
+            polarization=args.pol,
+            primary_orbit_eof=args.pri_eof,
+            secondary_orbit_eof=args.sec_eof,
+            bounds=bounds_t,
+            apply_esd=not args.no_esd,
+            rg_looks=args.rg_looks,
+            az_looks=args.az_looks,
+            geoid_offset_m=args.geoid_offset,
+        )
+        out_path = io.write_geotiff(prod, args.output)
+        print(
+            json.dumps(
+                {
+                    "output": str(out_path),
+                    "engine": prod.metadata.get("engine"),
+                    "bursts": prod.metadata.get("bursts_processed"),
+                    "esd": prod.metadata.get("esd"),
+                    "stats": prod.stats(),
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.command == "tops-stack":
+        bounds_t = None
+        if args.bounds:
+            parts = [float(x.strip()) for x in str(args.bounds).split(",")]
+            if len(parts) == 4:
+                bounds_t = (parts[0], parts[1], parts[2], parts[3])
+        ts = tops_insar.tops_stack(
+            args.scenes,
+            args.dem,
+            subswath=args.subswath,
+            polarization=args.pol,
+            bounds=bounds_t,
+            max_neighbors=args.max_neighbors,
+            apply_esd=not args.no_esd,
+            apply_aps_filter=not args.no_aps,
+            rg_looks=args.rg_looks,
+            az_looks=args.az_looks,
+            geoid_offset_m=args.geoid_offset,
+        )
+        h5_path = ts.save_hdf5(args.output)
+        summary = {
+            "output": str(h5_path),
+            "engine": ts.metadata.get("engine"),
+            "dates": ts.dates,
+            "date_pairs": ts.metadata.get("date_pairs"),
+            "bursts": ts.metadata.get("bursts_processed"),
+            "loop_closure": ts.metadata.get("loop_closure"),
+            "velocity_stats": ts.to_velocity_product().stats(),
+        }
+        if args.velocity_out:
+            summary["velocity_output"] = str(io.write_geotiff(ts.to_velocity_product(), args.velocity_out))
+        if args.ps_out:
+            ps_vec = insar.ps_extract(ts.to_velocity_product())
+            summary["ps_output"] = str(io.write_geojson(ps_vec, args.ps_out))
+            summary["ps_count"] = ps_vec.feature_count
+        print(json.dumps(summary, indent=2, default=str))
         return 0
 
     return 1

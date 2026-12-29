@@ -206,8 +206,10 @@ def subset(
     elif bbox is not None:
         west, south, east, north = (float(v) for v in bbox)
         inv = ~aff
-        c_a, r_a = inv * (west, north)
-        c_b, r_b = inv * (east, south)
+        c_a = inv.a * west + inv.b * north + inv.c
+        r_a = inv.d * west + inv.e * north + inv.f
+        c_b = inv.a * east + inv.b * south + inv.c
+        r_b = inv.d * east + inv.e * south + inv.f
         c0, c1 = max(0, int(np.floor(min(c_a, c_b)))), min(w, int(np.ceil(max(c_a, c_b))))
         r0, r1 = max(0, int(np.floor(min(r_a, r_b)))), min(h, int(np.ceil(max(r_a, r_b))))
     else:
@@ -219,7 +221,8 @@ def subset(
     cropped = product.array[r0:r1, c0:c1]
     has_coh = product.coherence is not None and product.coherence.shape == product.shape
     cropped_coh = product.coherence[r0:r1, c0:c1].copy() if has_coh and product.coherence is not None else None
-    aff_ox, aff_oy = aff @ (c0, r0)
+    aff_ox = aff.a * c0 + aff.b * r0 + aff.c
+    aff_oy = aff.d * c0 + aff.e * r0 + aff.f
     new_tf = Affine(aff.a, aff.b, aff_ox, aff.d, aff.e, aff_oy).to_gdal()
     return product.with_array(
         cropped,
@@ -258,7 +261,8 @@ def s1_burst_subset(
     has_coh = product.coherence is not None and product.coherence.shape == product.shape
     cropped_coh = product.coherence[r0:r1, :].copy() if has_coh and product.coherence is not None else None
     aff = Affine.from_gdal(*product.transform)
-    ox, oy = aff @ (0, r0)
+    ox = aff.b * r0 + aff.c
+    oy = aff.e * r0 + aff.f
     new_tf = Affine(aff.a, aff.b, ox, aff.d, aff.e, oy).to_gdal()
     return product.with_array(
         cropped,

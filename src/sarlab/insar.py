@@ -853,7 +853,10 @@ def sbas_invert(
     ref_pt: Optional[Tuple[int, int]] = None
     if reference_lonlat is not None:
         aff = Affine.from_gdal(*ref.transform)
-        c_f, r_f = (~aff) @ (float(reference_lonlat[0]), float(reference_lonlat[1]))
+        inv = ~aff
+        lx, ly = float(reference_lonlat[0]), float(reference_lonlat[1])
+        c_f = inv.a * lx + inv.b * ly + inv.c
+        r_f = inv.d * lx + inv.e * ly + inv.f
         r_ref = max(0, min(h - 1, int(np.floor(r_f))))
         c_ref = max(0, min(w - 1, int(np.floor(c_f))))
         ref_pt = (r_ref, c_ref)
@@ -1257,7 +1260,9 @@ def ps_extract(
     aff = Affine.from_gdal(*product.transform)
     feats = []
     for r, c in zip(rows, cols):
-        lon, lat = aff @ (float(c) + 0.5, float(r) + 0.5)
+        cf, rf = float(c) + 0.5, float(r) + 0.5
+        lon = aff.a * cf + aff.b * rf + aff.c
+        lat = aff.d * cf + aff.e * rf + aff.f
         feats.append({
             "type": "Feature",
             "geometry": {"type": "Point", "coordinates": [round(float(lon), 6), round(float(lat), 6)]},

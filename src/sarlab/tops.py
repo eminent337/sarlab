@@ -22,6 +22,7 @@ def _has_module(name: str) -> bool:
 def probe_tops_backends() -> Dict[str, Any]:
     """Report installed optional Python/C backends for MCF unwrapping and TOPS SLC ESD."""
     return {
+        "sarlab_native_tops": True,
         "snaphu": _has_module("snaphu"),
         "pygmtsar": _has_module("pygmtsar"),
         "dolphin": _has_module("dolphin"),
@@ -63,7 +64,9 @@ def prepare_tops_slc_pair(
 
     backends = probe_tops_backends()
     ready_engine = (
-        "isce3" if backends["isce3"] else ("pygmtsar" if backends["pygmtsar"] else None)
+        "sarlab-native-tops"
+        if backends.get("sarlab_native_tops")
+        else ("isce3" if backends["isce3"] else ("pygmtsar" if backends["pygmtsar"] else None))
     )
     return {
         "primary": str(p_path),

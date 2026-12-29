@@ -265,7 +265,10 @@ class TimeSeriesProduct:
         from rasterio.transform import Affine
 
         aff = Affine.from_gdal(*self.transform)
-        col_f, row_f = (~aff) @ (float(lon), float(lat))
+        inv = ~aff
+        lx, ly = float(lon), float(lat)
+        col_f = inv.a * lx + inv.b * ly + inv.c
+        row_f = inv.d * lx + inv.e * ly + inv.f
         col = int(math.floor(col_f))
         row = int(math.floor(row_f))
         h, w = self.spatial_shape

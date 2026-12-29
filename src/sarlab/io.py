@@ -331,10 +331,17 @@ def _crop_array_by_bounds(
     if cw <= 0 or rh <= 0:
         raise ValueError(f"Requested bounds {bounds} do not intersect product extent.")
     clipped = Window(c0, r0, cw, rh)
-    new_tf = tuple(float(v) for v in (aff * Affine.translation(c0, r0)).to_gdal())
+    new_tf = (
+        float(aff.a),
+        float(aff.b),
+        float(aff.a * c0 + aff.b * r0 + aff.c),
+        float(aff.d),
+        float(aff.e),
+        float(aff.d * c0 + aff.e * r0 + aff.f),
+    )
     arr_c = arr[r0 : r0 + rh, c0 : c0 + cw]
     coh_c = coh[r0 : r0 + rh, c0 : c0 + cw] if coh is not None else None
-    return arr_c, coh_c, (new_tf[0], new_tf[1], new_tf[2], new_tf[3], new_tf[4], new_tf[5])
+    return arr_c, coh_c, new_tf
 
 
 def _decode_crs_dataset(obj: Any, default: str = "EPSG:4326") -> str:
@@ -419,7 +426,15 @@ def _compute_hdf5_window(
         return slice(0, full_h), slice(0, full_w), tf, flip_y
 
     aff = Affine.from_gdal(*tf)
-    new_tf_raw = tuple(float(v) for v in (aff * Affine.translation(c0, r0)).to_gdal())
+    new_tf_aff = Affine(
+        aff.a,
+        aff.b,
+        aff.a * c0 + aff.b * r0 + aff.c,
+        aff.d,
+        aff.e,
+        aff.d * c0 + aff.e * r0 + aff.f,
+    )
+    new_tf_raw = tuple(float(v) for v in new_tf_aff.to_gdal())
     new_tf = (new_tf_raw[0], new_tf_raw[1], new_tf_raw[2], new_tf_raw[3], new_tf_raw[4], new_tf_raw[5])
     if flip_y:
         nr0 = full_h - (r0 + rh)

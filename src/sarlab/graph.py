@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 from xml.sax.saxutils import escape
 
-from . import insar, io, sar
+from . import insar, io, sar, tops_insar
 from .gpu import gpu_info
 from .tops import probe_tops_backends
 from .types import LOSGeometry, RasterProduct, VectorProduct
@@ -27,6 +27,8 @@ SUPPORTED_OPERATORS: List[str] = [
     "Coregister",
     "Terrain-Correction",
     "Interferogram",
+    "S1-TOPS-Interferogram",
+    "S1-TOPS-Stack",
     "Topo-Phase-Removal",
     "GoldsteinFilter",
     "Phase-Unwrap",
@@ -175,12 +177,14 @@ class Graph:
             nid = el.get("id", "")
             op_el = el.find("operator")
             op = op_el.text.strip() if op_el is not None and op_el.text else el.get("operator", "")
+            src_el = el.find("sources")
             sources = [
                 src.get("ref") or src.get("refid")
-                for src in (el.find("sources") or [])
+                for src in (list(src_el) if src_el is not None else [])
                 if (src.get("ref") or src.get("refid"))
             ]
-            params = {p.tag: _coerce_param(p.text) for p in (el.find("parameters") or [])}
+            params_el = el.find("parameters")
+            params = {p.tag: _coerce_param(p.text) for p in (list(params_el) if params_el is not None else [])}
             g.add(nid, op, sources=[s for s in sources if s], **params)
         return g
 
@@ -241,6 +245,66 @@ class Graph:
                 prod = sar.coregister(_r(0), _r(1), spline_order=int(p.get("splineOrder", 3)), device=str(p.get("device", "auto")))
             elif "terrain" in op:
                 prod = sar.terrain_correct(_r(0), output_crs=str(p.get("outputCrs", "EPSG:4326")))
+            elif op == "s1-tops-stack":
+                raw_scenes = str(p.get("scenePaths") or "").replace(";", ",")
+                scenes_list = [s.strip() for s in raw_scenes.split(",") if s.strip()]
+                raw_bounds = str(p.get("bounds") or "").strip()
+                bounds_t = (
+                    tuple(float(x.strip()) for x in raw_bounds.split(","))
+                    if raw_bounds and len(raw_bounds.split(",")) == 4
+                    else None
+                )
+                raw_dates = str(p.get("dates") or "").strip()
+                dates_list = [x.strip() for x in raw_dates.split(",") if x.strip()] if raw_dates else None
+                raw_bi = str(p.get("burstIndices") or "").strip()
+                bi_list = [int(x.strip()) for x in raw_bi.split(",") if x.strip()] if raw_bi else None
+                ts = tops_insar.tops_stack(
+                    scenes_list,
+                    str(p.get("demPath") or ""),
+                    dates=dates_list,
+                    subswath=str(p.get("subswath", "IW1")),
+                    polarization=str(p.get("polarization", "VV")),
+                    burst_indices=bi_list,
+                    bounds=bounds_t,  # type: ignore[arg-type]
+                    max_neighbors=int(p.get("maxNeighbors", 2)),
+                    apply_esd=bool(p.get("applyEsd", True)),
+                    remove_topo_phase=bool(p.get("removeTopoPhase", True)),
+                    rg_looks=int(p.get("rgLooks", 10)),
+                    az_looks=int(p.get("azLooks", 2)),
+                    apply_aps_filter=bool(p.get("applyApsFilter", True)),
+                    output_crs=str(p.get("outputCrs", "EPSG:4326")),
+                    geoid_offset_m=float(p.get("geoidOffsetM", 0.0)),
+                )
+                if p.get("outputHdf5"):
+                    ts.save_hdf5(str(p["outputHdf5"]))
+                prod = ts.to_velocity_product()
+            elif op == "s1-tops-interferogram":
+                raw_bounds = str(p.get("bounds") or "").strip()
+                bounds_t = (
+                    tuple(float(x.strip()) for x in raw_bounds.split(","))
+                    if raw_bounds and len(raw_bounds.split(",")) == 4
+                    else None
+                )
+                raw_bi = str(p.get("burstIndices") or "").strip()
+                bi_list = [int(x.strip()) for x in raw_bi.split(",") if x.strip()] if raw_bi else None
+                prod = tops_insar.tops_interferogram(
+                    str(p.get("primaryPath") or ""),
+                    str(p.get("secondaryPath") or ""),
+                    str(p.get("demPath") or ""),
+                    subswath=str(p.get("subswath", "IW1")),
+                    polarization=str(p.get("polarization", "VV")),
+                    primary_orbit_eof=p.get("primaryOrbitEof") or None,
+                    secondary_orbit_eof=p.get("secondaryOrbitEof") or None,
+                    burst_indices=bi_list,
+                    bounds=bounds_t,  # type: ignore[arg-type]
+                    apply_esd=bool(p.get("applyEsd", True)),
+                    remove_topo_phase=bool(p.get("removeTopoPhase", True)),
+                    rg_looks=int(p.get("rgLooks", 10)),
+                    az_looks=int(p.get("azLooks", 2)),
+                    geocode=bool(p.get("geocode", True)),
+                    output_crs=str(p.get("outputCrs", "EPSG:4326")),
+                    geoid_offset_m=float(p.get("geoidOffsetM", 0.0)),
+                )
             elif "interferogram" in op:
                 sec = ups[1] if len(ups) > 1 and isinstance(ups[1], RasterProduct) else None
                 prod = insar.interferogram(_r(0), sec, coherence_window=int(p.get("coherenceWindow", 5)))

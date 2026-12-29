@@ -15,7 +15,7 @@ import math
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
@@ -388,8 +388,10 @@ def geo_to_radar(
     *,
     orbit: Optional[OrbitTrack] = None,
     burst_idx: Optional[int] = None,
+    eta_init: Optional[np.ndarray] = None,
     max_iter: int = 10,
     tol_s: float = 1e-9,
+    chunk_size: int = 200_000,
 ) -> Dict[str, np.ndarray]:
     """Vectorized zero-Doppler Range-Doppler solver mapping WGS84 targets to radar coords."""
     orb = orbit if orbit is not None else swath.orbit
@@ -402,9 +404,10 @@ def geo_to_radar(
         np.asarray(height_m, dtype=np.float64),
     )
     out_shape = lon_arr.shape
-    p_tgt = llh_to_ecef(lon_arr, lat_arr, h_arr).reshape(-1, 3)
-    n_pts = p_tgt.shape[0]
-    valid = np.all(np.isfinite(p_tgt), axis=1)
+    lon_flat = lon_arr.ravel()
+    lat_flat = lat_arr.ravel()
+    h_flat = h_arr.ravel()
+    n_pts = lon_flat.size
 
     if burst_idx is not None:
         eta0_guess = swath.bursts[burst_idx].mid_azimuth_time_s(swath.azimuth_time_interval_s)
@@ -417,68 +420,113 @@ def geo_to_radar(
     else:
         eta0_guess = 0.5 * (t_min + t_max)
 
-    eta = np.full(n_pts, float(np.clip(eta0_guess, t_min, t_max)), dtype=np.float64)
-    p_safe = np.where(valid[:, None], p_tgt, llh_to_ecef(0.0, 0.0, 0.0)[None, :])
+    eta_init_flat: Optional[np.ndarray] = None
+    if eta_init is not None:
+        eta_init_b = np.broadcast_to(np.asarray(eta_init, dtype=np.float64), out_shape)
+        eta_init_flat = eta_init_b.ravel()
 
-    pos = np.zeros_like(p_safe)
-    vel = np.zeros_like(p_safe)
-    for _ in range(max(1, int(max_iter))):
-        pos, vel, acc = interpolate_orbit_hermite_pva(orb, eta)
-        diff = pos - p_safe
-        f = np.sum(diff * vel, axis=1)
-        fp = np.sum(vel * vel, axis=1) + np.sum(diff * acc, axis=1)
-        step = np.where(np.abs(fp) > 1e-6, f / np.where(np.abs(fp) > 1e-6, fp, 1.0), 0.0)
-        eta_next = np.clip(eta - step, t_min, t_max)
-        max_step = float(np.max(np.abs(eta_next[valid] - eta[valid]))) if np.any(valid) else 0.0
-        eta = eta_next
-        if max_step < float(tol_s):
-            break
+    eta_all = np.full(n_pts, np.nan, dtype=np.float64)
+    slant_range_all = np.full(n_pts, np.nan, dtype=np.float64)
+    slant_range_time_all = np.full(n_pts, np.nan, dtype=np.float64)
+    sample_all = np.full(n_pts, np.nan, dtype=np.float64)
+    incidence_all = np.full(n_pts, np.nan, dtype=np.float64)
+    line_all = np.full(n_pts, np.nan, dtype=np.float64)
+    line_in_burst_all = np.full(n_pts, np.nan, dtype=np.float64)
 
-    pos, _vel, _acc = interpolate_orbit_hermite_pva(orb, eta)
-    los = pos - p_safe
-    slant_range_m = np.linalg.norm(los, axis=1)
-    slant_range_time_s = 2.0 * slant_range_m / SPEED_OF_LIGHT_M_S
-    sample = (slant_range_time_s - swath.slant_range_time_s) * swath.range_sampling_rate_hz
-
-    # Ellipsoidal surface normal for incidence angle
-    lon_r = np.deg2rad(lon_arr.ravel())
-    lat_r = np.deg2rad(lat_arr.ravel())
-    normal = np.stack(
-        [np.cos(lat_r) * np.cos(lon_r), np.cos(lat_r) * np.sin(lon_r), np.sin(lat_r)],
-        axis=1,
+    b_mids = (
+        np.array([b.mid_azimuth_time_s(swath.azimuth_time_interval_s) for b in swath.bursts], dtype=np.float64)
+        if (swath.bursts and burst_idx is None)
+        else None
     )
-    los_hat = los / np.maximum(slant_range_m[:, None], 1e-6)
-    cos_inc = np.clip(np.sum(los_hat * normal, axis=1), -1.0, 1.0)
-    incidence_deg = np.rad2deg(np.arccos(cos_inc))
+    b_starts = (
+        np.array([b.azimuth_time_s for b in swath.bursts], dtype=np.float64)
+        if (swath.bursts and burst_idx is None)
+        else None
+    )
 
-    if swath.bursts:
-        if burst_idx is not None:
-            b = swath.bursts[burst_idx]
-            line_in_burst = (eta - b.azimuth_time_s) / swath.azimuth_time_interval_s
-            line = float(burst_idx * swath.lines_per_burst) + line_in_burst
+    cs = max(1, int(chunk_size))
+    n_it = max(1, int(max_iter))
+    tol = float(tol_s)
+    eta0_clip = float(np.clip(eta0_guess, t_min, t_max))
+
+    for s0 in range(0, n_pts, cs):
+        s1 = min(n_pts, s0 + cs)
+        lc = lon_flat[s0:s1]
+        ac = lat_flat[s0:s1]
+        hc = h_flat[s0:s1]
+        p_tgt = llh_to_ecef(lc, ac, hc)
+        valid = np.all(np.isfinite(p_tgt), axis=1)
+        if not np.any(valid):
+            continue
+
+        if eta_init_flat is not None:
+            ec_init = eta_init_flat[s0:s1]
+            eta_c = np.where(np.isfinite(ec_init), np.clip(ec_init, t_min, t_max), eta0_clip)
         else:
-            b_mids = np.array([b.mid_azimuth_time_s(swath.azimuth_time_interval_s) for b in swath.bursts], dtype=np.float64)
-            b_starts = np.array([b.azimuth_time_s for b in swath.bursts], dtype=np.float64)
-            nearest = np.argmin(np.abs(eta[:, None] - b_mids[None, :]), axis=1)
-            line_in_burst = (eta - b_starts[nearest]) / swath.azimuth_time_interval_s
-            line = nearest.astype(np.float64) * float(swath.lines_per_burst) + line_in_burst
-    else:
-        line_in_burst = np.zeros(n_pts, dtype=np.float64)
-        line = np.zeros(n_pts, dtype=np.float64)
+            eta_c = np.full(s1 - s0, eta0_clip, dtype=np.float64)
 
-    out_map = {
-        "azimuth_time_s": eta,
-        "slant_range_m": slant_range_m,
-        "slant_range_time_s": slant_range_time_s,
-        "line": line,
-        "line_in_burst": line_in_burst,
-        "sample": sample,
-        "incidence_deg": incidence_deg,
+        active = valid.copy()
+        for _ in range(n_it):
+            if not np.any(active):
+                break
+            idx_a = np.flatnonzero(active)
+            pos_a, vel_a, acc_a = interpolate_orbit_hermite_pva(orb, eta_c[idx_a])
+            diff = pos_a - p_tgt[idx_a]
+            f = np.sum(diff * vel_a, axis=1)
+            fp = np.sum(vel_a * vel_a, axis=1) + np.sum(diff * acc_a, axis=1)
+            step = np.where(np.abs(fp) > 1e-6, f / np.where(np.abs(fp) > 1e-6, fp, 1.0), 0.0)
+            eta_next = np.clip(eta_c[idx_a] - step, t_min, t_max)
+            done = np.abs(eta_next - eta_c[idx_a]) < tol
+            eta_c[idx_a] = eta_next
+            active[idx_a[done]] = False
+
+        idx_v = np.flatnonzero(valid)
+        pos_v, _vel_v, _acc_v = interpolate_orbit_hermite_pva(orb, eta_c[idx_v])
+        los = pos_v - p_tgt[idx_v]
+        sr_m = np.linalg.norm(los, axis=1)
+        sr_t = 2.0 * sr_m / SPEED_OF_LIGHT_M_S
+        samp = (sr_t - swath.slant_range_time_s) * swath.range_sampling_rate_hz
+
+        lon_r = np.deg2rad(lc[idx_v])
+        lat_r = np.deg2rad(ac[idx_v])
+        normal = np.stack(
+            [np.cos(lat_r) * np.cos(lon_r), np.cos(lat_r) * np.sin(lon_r), np.sin(lat_r)],
+            axis=1,
+        )
+        los_hat = los / np.maximum(sr_m[:, None], 1e-6)
+        inc_deg = np.rad2deg(np.arccos(np.clip(np.sum(los_hat * normal, axis=1), -1.0, 1.0)))
+
+        sl = slice(s0, s1)
+        eta_all[sl][idx_v] = eta_c[idx_v]
+        slant_range_all[sl][idx_v] = sr_m
+        slant_range_time_all[sl][idx_v] = sr_t
+        sample_all[sl][idx_v] = samp
+        incidence_all[sl][idx_v] = inc_deg
+
+        if swath.bursts:
+            if burst_idx is not None:
+                b = swath.bursts[burst_idx]
+                lib = (eta_c[idx_v] - b.azimuth_time_s) / swath.azimuth_time_interval_s
+                line_in_burst_all[sl][idx_v] = lib
+                line_all[sl][idx_v] = float(burst_idx * swath.lines_per_burst) + lib
+            else:
+                nearest = np.argmin(np.abs(eta_c[idx_v, None] - b_mids[None, :]), axis=1)  # type: ignore[index]
+                lib = (eta_c[idx_v] - b_starts[nearest]) / swath.azimuth_time_interval_s  # type: ignore[index]
+                line_in_burst_all[sl][idx_v] = lib
+                line_all[sl][idx_v] = nearest.astype(np.float64) * float(swath.lines_per_burst) + lib
+        else:
+            line_in_burst_all[sl][idx_v] = 0.0
+            line_all[sl][idx_v] = 0.0
+
+    return {
+        "azimuth_time_s": eta_all.reshape(out_shape),
+        "slant_range_m": slant_range_all.reshape(out_shape),
+        "slant_range_time_s": slant_range_time_all.reshape(out_shape),
+        "line": line_all.reshape(out_shape),
+        "line_in_burst": line_in_burst_all.reshape(out_shape),
+        "sample": sample_all.reshape(out_shape),
+        "incidence_deg": incidence_all.reshape(out_shape),
     }
-    for key, arr in out_map.items():
-        arr = np.where(valid, arr, np.nan)
-        out_map[key] = arr.reshape(out_shape)
-    return out_map
 
 
 def _nearest_fm_rate(swath: S1TopsSwath, eta_s: float) -> S1FmRatePoly:
@@ -559,6 +607,219 @@ def reramp_burst(deramped_burst: np.ndarray, deramp_phase_rad: np.ndarray) -> np
     return np.asarray(deramped_burst, dtype=np.complex128) * np.exp(1j * np.asarray(deramp_phase_rad, dtype=np.float64))
 
 
+def _sample_dem_llh(
+    dem: Any,
+    lon_deg: np.ndarray,
+    lat_deg: np.ndarray,
+    *,
+    default_height_m: float = 0.0,
+    geoid_offset_m: float = 0.0,
+    _cached_dem_prep: Optional[Dict[str, Any]] = None,
+) -> np.ndarray:
+    """Bilinearly sample elevation (m ellipsoid) from a float, array, or RasterProduct DEM."""
+    if dem is None:
+        return np.full_like(lon_deg, float(default_height_m) + float(geoid_offset_m), dtype=np.float64)
+    if isinstance(dem, (int, float, np.floating, np.integer)):
+        return np.full_like(lon_deg, float(dem) + float(geoid_offset_m), dtype=np.float64)
+
+    from scipy.ndimage import map_coordinates
+
+    if _cached_dem_prep is not None:
+        arr = _cached_dem_prep["arr"]
+        inv = _cached_dem_prep["inv"]
+        is_geo = _cached_dem_prep["is_geo"]
+        crs_str = _cached_dem_prep["crs_str"]
+    else:
+        from rasterio.transform import Affine
+
+        arr_raw = np.asarray(dem.array, dtype=np.float64)
+        arr = np.where(np.isfinite(arr_raw), arr_raw, float(default_height_m))
+        inv = ~Affine.from_gdal(*dem.transform)
+        crs_str = str(getattr(dem, "crs", "EPSG:4326") or "EPSG:4326")
+        is_geo = crs_str.upper() in ("EPSG:4326", "OGC:CRS84", "WGS84")
+
+    if is_geo:
+        x_map = lon_deg
+        y_map = lat_deg
+    else:
+        from rasterio.warp import transform as warp_transform
+
+        xs, ys = warp_transform("EPSG:4326", crs_str, lon_deg.ravel().tolist(), lat_deg.ravel().tolist())
+        x_map = np.asarray(xs, dtype=np.float64).reshape(lon_deg.shape)
+        y_map = np.asarray(ys, dtype=np.float64).reshape(lat_deg.shape)
+
+    # Pixel centers are at integer indices (col, row) -> shift by -0.5 from GDAL corner convention
+    cols = (inv.a * x_map + inv.b * y_map + inv.c) - 0.5
+    rows = (inv.d * x_map + inv.e * y_map + inv.f) - 0.5
+    h = map_coordinates(arr, [rows, cols], order=1, mode="nearest")
+    return h + float(geoid_offset_m)
+
+
+def radar_to_geo(
+    swath: S1TopsSwath,
+    burst_idx: int,
+    lines: np.ndarray,
+    samples: np.ndarray,
+    dem: Any = None,
+    *,
+    default_height_m: float = 0.0,
+    orbit: Optional[OrbitTrack] = None,
+    geoid_offset_m: float = 0.0,
+    max_iter: int = 12,
+    tol_m: float = 1e-3,
+    chunk_size: int = 200_000,
+) -> Dict[str, np.ndarray]:
+    """Vectorized zero-Doppler Range-Doppler-DEM solver mapping radar coords to WGS84.
+
+    Solves ``h_ell(T(theta)) - (h_dem(lon, lat) + geoid_offset_m) = 0`` along the
+    exact right-looking zero-Doppler circle centered at satellite position ``P(eta)``
+    with radius equal to slant range ``R(sample)``.
+    """
+    orb = orbit if orbit is not None else swath.orbit
+    b = swath.bursts[burst_idx]
+
+    ln_in = np.asarray(lines, dtype=np.float64)
+    sp_in = np.asarray(samples, dtype=np.float64)
+    ln_b, sp_b = np.broadcast_arrays(ln_in, sp_in)
+    out_shape = ln_b.shape
+
+    ln_flat = ln_b.ravel()
+    sp_flat = sp_b.ravel()
+    n_pts = ln_flat.size
+    eta_flat = b.azimuth_time_s + ln_flat * swath.azimuth_time_interval_s
+    sr_all = 0.5 * SPEED_OF_LIGHT_M_S * (
+        swath.slant_range_time_s + sp_flat / swath.range_sampling_rate_hz
+    )
+
+    # Evaluate cubic Hermite orbit once per unique azimuth time for speed
+    eta_unique, inv_idx = np.unique(eta_flat, return_inverse=True)
+    pos_u, vel_u = interpolate_orbit_hermite(orb, eta_unique)
+
+    # Build orthonormal right-looking zero-Doppler basis on unique azimuth rows
+    v_norm_u = np.linalg.norm(vel_u, axis=1, keepdims=True)
+    v_hat_u = vel_u / np.maximum(v_norm_u, 1e-12)
+    p_norm_u = np.linalg.norm(pos_u, axis=1)
+    n_hat_u = -pos_u / np.maximum(p_norm_u[:, None], 1e-12)
+    n_dot_v_u = np.sum(n_hat_u * v_hat_u, axis=1, keepdims=True)
+    n_perp_u = n_hat_u - n_dot_v_u * v_hat_u
+    n_perp_u = n_perp_u / np.maximum(np.linalg.norm(n_perp_u, axis=1, keepdims=True), 1e-12)
+    # Right-looking: n_perp x v_hat points starboard (East for ASC, West for DESC)
+    c_perp_u = np.cross(n_perp_u, v_hat_u)
+
+    dem_prep: Optional[Dict[str, Any]] = None
+    if dem is not None and not isinstance(dem, (int, float, np.floating, np.integer)):
+        from rasterio.transform import Affine
+
+        arr_raw = np.asarray(dem.array, dtype=np.float64)
+        crs_str = str(getattr(dem, "crs", "EPSG:4326") or "EPSG:4326")
+        dem_prep = {
+            "arr": np.where(np.isfinite(arr_raw), arr_raw, float(default_height_m)),
+            "inv": ~Affine.from_gdal(*dem.transform),
+            "crs_str": crs_str,
+            "is_geo": crs_str.upper() in ("EPSG:4326", "OGC:CRS84", "WGS84"),
+        }
+
+    lon_all = np.empty(n_pts, dtype=np.float64)
+    lat_all = np.empty(n_pts, dtype=np.float64)
+    h_all = np.empty(n_pts, dtype=np.float64)
+    xyz_all = np.empty((n_pts, 3), dtype=np.float64)
+    inc_all = np.empty(n_pts, dtype=np.float64)
+
+    re_init = 6371000.0 + float(default_height_m) + float(geoid_offset_m)
+    cs = max(1, int(chunk_size))
+    n_it = max(1, int(max_iter))
+    tol = float(tol_m)
+
+    for s0 in range(0, n_pts, cs):
+        s1 = min(n_pts, s0 + cs)
+        idx_u = inv_idx[s0:s1]
+        pos_c = pos_u[idx_u]
+        p_norm_c = p_norm_u[idx_u]
+        n_perp_c = n_perp_u[idx_u]
+        c_perp_c = c_perp_u[idx_u]
+        sr_c = sr_all[s0:s1]
+
+        cos_t0 = np.clip(
+            (p_norm_c * p_norm_c + sr_c * sr_c - re_init * re_init)
+            / np.maximum(2.0 * p_norm_c * sr_c, 1e-6),
+            -1.0,
+            1.0,
+        )
+        theta_c = np.arccos(cos_t0)
+        active = np.ones(s1 - s0, dtype=bool)
+
+        for _ in range(n_it):
+            if not np.any(active):
+                break
+            ia = np.flatnonzero(active)
+            th_a = theta_c[ia]
+            cos_th = np.cos(th_a)
+            sin_th = np.sin(th_a)
+            dir_a = cos_th[:, None] * n_perp_c[ia] + sin_th[:, None] * c_perp_c[ia]
+            t_a = pos_c[ia] + sr_c[ia, None] * dir_a
+            lon_a, lat_a, h_a = ecef_to_llh(t_a)
+            h_tgt = _sample_dem_llh(
+                dem,
+                lon_a,
+                lat_a,
+                default_height_m=default_height_m,
+                geoid_offset_m=geoid_offset_m,
+                _cached_dem_prep=dem_prep,
+            )
+            g = h_a - h_tgt
+            done = np.abs(g) < tol
+            if np.any(done):
+                active[ia[done]] = False
+            still = ~done
+            if not np.any(still):
+                break
+
+            ia_s = ia[still]
+            lon_r = np.deg2rad(lon_a[still])
+            lat_r = np.deg2rad(lat_a[still])
+            u_up = np.stack(
+                [np.cos(lat_r) * np.cos(lon_r), np.cos(lat_r) * np.sin(lon_r), np.sin(lat_r)],
+                axis=1,
+            )
+            dt_dtheta = sr_c[ia_s, None] * (
+                -sin_th[still, None] * n_perp_c[ia_s] + cos_th[still, None] * c_perp_c[ia_s]
+            )
+            dg = np.sum(dt_dtheta * u_up, axis=1)
+            safe_dg = np.where(np.abs(dg) > 1.0, dg, np.sign(dg + 1e-12) * 1.0)
+            step = np.clip(g[still] / safe_dg, -0.05, 0.05)
+            theta_c[ia_s] = np.clip(theta_c[ia_s] - step, 1e-4, math.pi * 0.5)
+
+        cos_th = np.cos(theta_c)
+        sin_th = np.sin(theta_c)
+        dir_vec = cos_th[:, None] * n_perp_c + sin_th[:, None] * c_perp_c
+        t_xyz = pos_c + sr_c[:, None] * dir_vec
+        lon_deg, lat_deg, h_ell = ecef_to_llh(t_xyz)
+
+        lon_r = np.deg2rad(lon_deg)
+        lat_r = np.deg2rad(lat_deg)
+        normal = np.stack(
+            [np.cos(lat_r) * np.cos(lon_r), np.cos(lat_r) * np.sin(lon_r), np.sin(lat_r)],
+            axis=1,
+        )
+        cos_inc = np.clip(np.sum((-dir_vec) * normal, axis=1), -1.0, 1.0)
+
+        sl = slice(s0, s1)
+        lon_all[sl] = lon_deg
+        lat_all[sl] = lat_deg
+        h_all[sl] = h_ell
+        xyz_all[sl] = t_xyz
+        inc_all[sl] = np.rad2deg(np.arccos(cos_inc))
+
+    return {
+        "lon_deg": lon_all.reshape(out_shape),
+        "lat_deg": lat_all.reshape(out_shape),
+        "height_m": h_all.reshape(out_shape),
+        "ecef_xyz": xyz_all.reshape(out_shape + (3,)),
+        "slant_range_m": sr_all.reshape(out_shape),
+        "incidence_deg": inc_all.reshape(out_shape),
+    }
+
+
 def tops_backgeocode(
     primary: S1TopsSwath,
     secondary: S1TopsSwath,
@@ -608,6 +869,7 @@ __all__ = [
     "geo_to_radar",
     "llh_to_ecef",
     "parse_s1_tops_xml",
+    "radar_to_geo",
     "reramp_burst",
     "tops_backgeocode",
 ]
