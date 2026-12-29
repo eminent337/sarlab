@@ -10,6 +10,7 @@ from typing import Any, Dict, Optional, Tuple, Union
 import numpy as np
 
 from .types import (
+    NISAR_LBAND_WAVELENGTH_M,
     SPEED_OF_LIGHT_M_S,
     RasterProduct,
     VectorProduct,
@@ -287,6 +288,324 @@ def _read_s1_safe(path: Path, polarization: str = "VV", subswath: str = "IW2") -
     return prod
 
 
+def _grid_from_xy_coords(
+    x: np.ndarray, y: np.ndarray
+) -> Tuple[Tuple[float, float, float, float, float, float], bool]:
+    """Build a north-up GDAL 6-tuple transform from 1-D x/y coordinate arrays.
+
+    Returns ``(transform, flip_y)`` where ``flip_y=True`` indicates rows should
+    be reversed with ``arr[::-1, :]`` so row 0 is the northern edge.
+    """
+    xv = np.asarray(x, dtype=np.float64).ravel()
+    yv = np.asarray(y, dtype=np.float64).ravel()
+    dx = float(np.median(np.diff(xv))) if xv.size > 1 else 1.0
+    dy_raw = float(np.median(np.diff(yv))) if yv.size > 1 else -1.0
+    flip_y = bool(dy_raw > 0)
+    dy_abs = abs(dy_raw) if abs(dy_raw) > 0 else 1.0
+    dx_abs = abs(dx) if abs(dx) > 0 else 1.0
+    x_first = float(xv[0] - 0.5 * dx_abs)
+    y_max = float(np.max(yv))
+    y_first = y_max + 0.5 * dy_abs
+    return (x_first, dx_abs, 0.0, y_first, 0.0, -dy_abs), flip_y
+
+
+def _crop_array_by_bounds(
+    arr: np.ndarray,
+    transform: Tuple[float, float, float, float, float, float],
+    bounds: Optional[Tuple[float, float, float, float]],
+    *,
+    coh: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, Optional[np.ndarray], Tuple[float, float, float, float, float, float]]:
+    if bounds is None:
+        return arr, coh, transform
+    from rasterio.transform import Affine
+    from rasterio.windows import Window, from_bounds
+
+    aff = Affine.from_gdal(*transform)
+    h, w = arr.shape[:2]
+    win = from_bounds(*bounds, transform=aff).round_offsets().round_lengths()
+    c0 = max(0, min(w, int(win.col_off)))
+    r0 = max(0, min(h, int(win.row_off)))
+    cw = max(0, min(w - c0, int(win.width)))
+    rh = max(0, min(h - r0, int(win.height)))
+    if cw <= 0 or rh <= 0:
+        raise ValueError(f"Requested bounds {bounds} do not intersect product extent.")
+    clipped = Window(c0, r0, cw, rh)
+    new_tf = tuple(float(v) for v in (aff * Affine.translation(c0, r0)).to_gdal())
+    arr_c = arr[r0 : r0 + rh, c0 : c0 + cw]
+    coh_c = coh[r0 : r0 + rh, c0 : c0 + cw] if coh is not None else None
+    return arr_c, coh_c, (new_tf[0], new_tf[1], new_tf[2], new_tf[3], new_tf[4], new_tf[5])
+
+
+def _decode_crs_dataset(obj: Any, default: str = "EPSG:4326") -> str:
+    if obj is None:
+        return default
+    try:
+        if hasattr(obj, "attrs"):
+            for attr_key in ("epsg_code", "EPSG_code", "epsg"):
+                if attr_key in obj.attrs:
+                    return f"EPSG:{int(obj.attrs[attr_key])}"
+            for attr_key in ("crs_wkt", "spatial_ref"):
+                if attr_key in obj.attrs:
+                    val = obj.attrs[attr_key]
+                    if isinstance(val, (bytes, np.bytes_)):
+                        val = val.decode("utf-8", errors="ignore")
+                    text = str(val).strip()
+                    if text:
+                        return text
+        if hasattr(obj, "ndim") and obj.ndim == 0:
+            raw = obj[()]
+            if isinstance(raw, (bytes, np.bytes_)):
+                raw = raw.decode("utf-8", errors="ignore")
+            if isinstance(raw, (int, np.integer)):
+                return f"EPSG:{int(raw)}"
+            text = str(raw).strip()
+            if text.isdigit():
+                return f"EPSG:{int(text)}"
+            if text:
+                return text
+    except Exception:
+        return default
+    return default
+
+
+def read_nisar_gunw(
+    path: Union[str, Path],
+    *,
+    frequency: str = "A",
+    polarization: str = "HH",
+    layer: str = "unwrapped",
+    bounds: Optional[Tuple[float, float, float, float]] = None,
+) -> RasterProduct:
+    """Read an official NASA NISAR Level-2 GUNW HDF5 interferogram product."""
+    import h5py
+
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise FileNotFoundError(f"NISAR GUNW file not found: {p}")
+
+    freq_grp = f"frequency{frequency.strip().upper()}"
+    pol = polarization.strip().upper()
+    layer_key = layer.strip().lower()
+    base = f"/science/LSAR/GUNW/grids/{freq_grp}"
+    if layer_key == "wrapped":
+        ds_path = f"{base}/wrappedInterferogram/{pol}/wrappedInterferogram"
+        coh_path = f"{base}/wrappedInterferogram/{pol}/coherenceMagnitude"
+    else:
+        ds_path = f"{base}/unwrappedInterferogram/{pol}/unwrappedPhase"
+        coh_path = f"{base}/unwrappedInterferogram/{pol}/coherenceMagnitude"
+
+    with h5py.File(p, "r") as hf:
+        if ds_path not in hf:
+            raise KeyError(f"Dataset '{ds_path}' not found in NISAR GUNW file: {p.name}")
+        raw = np.asarray(hf[ds_path][()])
+        if np.iscomplexobj(raw):
+            arr = np.angle(raw).astype(np.float64)
+            arr[~np.isfinite(raw.real) | ~np.isfinite(raw.imag)] = np.nan
+        else:
+            arr = raw.astype(np.float64)
+        coh_arr: Optional[np.ndarray] = None
+        if coh_path in hf:
+            coh_raw = np.asarray(hf[coh_path][()], dtype=np.float64)
+            coh_arr = np.clip(coh_raw, 0.0, 1.0)
+        x_ds = hf.get(f"{base}/unwrappedInterferogram/xCoordinates") or hf.get(f"{base}/xCoordinates")
+        y_ds = hf.get(f"{base}/unwrappedInterferogram/yCoordinates") or hf.get(f"{base}/yCoordinates")
+        if x_ds is not None and y_ds is not None:
+            tf, flip_y = _grid_from_xy_coords(x_ds[()], y_ds[()])
+            if flip_y:
+                arr = arr[::-1, :]
+                if coh_arr is not None:
+                    coh_arr = coh_arr[::-1, :]
+        else:
+            tf = (0.0, 1.0, 0.0, 0.0, 0.0, -1.0)
+        proj_obj = hf.get(f"{base}/unwrappedInterferogram/projection") or hf.get(f"{base}/projection")
+        crs = _decode_crs_dataset(proj_obj, default="EPSG:4326")
+
+    arr, coh_arr, tf = _crop_array_by_bounds(arr, tf, bounds, coh=coh_arr)
+    if coh_arr is not None:
+        coh_arr[~np.isfinite(arr)] = np.nan
+    return RasterProduct(
+        array=arr,
+        transform=tf,
+        crs=crs,
+        units="rad",
+        coherence=coh_arr,
+        s1_metadata={"wavelength_m": NISAR_LBAND_WAVELENGTH_M, "mission": "NISAR"},
+        metadata={
+            "engine": "h5py-nisar-gunw",
+            "mission": "NISAR",
+            "product_type": "GUNW",
+            "frequency": freq_grp,
+            "polarization": pol,
+            "layer": layer_key,
+            "coherence_source": "nisar_gunw" if coh_arr is not None else None,
+            "stats": array_stats(arr),
+        },
+        product_path=str(p),
+    )
+
+
+def read_opera_disp(
+    path: Union[str, Path],
+    *,
+    layer: str = "displacement",
+    bounds: Optional[Tuple[float, float, float, float]] = None,
+) -> RasterProduct:
+    """Read an official NASA OPERA DISP-S1 NetCDF-4/HDF5 surface displacement product."""
+    import h5py
+
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise FileNotFoundError(f"OPERA DISP-S1 file not found: {p}")
+
+    with h5py.File(p, "r") as hf:
+        if layer not in hf:
+            raise KeyError(f"Layer '{layer}' not found in OPERA DISP-S1 file: {p.name}")
+        ds = hf[layer]
+        arr = np.asarray(ds[()], dtype=np.float64)
+        fill = ds.attrs.get("_FillValue")
+        if fill is not None:
+            fv = float(fill[0] if np.ndim(fill) > 0 else fill)
+            if np.isfinite(fv):
+                arr = np.where(arr == fv, np.nan, arr)
+        raw_units = ds.attrs.get("units", "m")
+        if isinstance(raw_units, (bytes, np.bytes_)):
+            raw_units = raw_units.decode("utf-8", errors="ignore")
+        units = str(raw_units).strip() or "m"
+
+        coh_arr: Optional[np.ndarray] = None
+        for cname in ("temporal_coherence", "interferometric_correlation"):
+            if cname in hf and tuple(hf[cname].shape) == tuple(arr.shape):
+                coh_arr = np.clip(np.asarray(hf[cname][()], dtype=np.float64), 0.0, 1.0)
+                break
+
+        if "x" in hf and "y" in hf:
+            tf, flip_y = _grid_from_xy_coords(hf["x"][()], hf["y"][()])
+            if flip_y:
+                arr = arr[::-1, :]
+                if coh_arr is not None:
+                    coh_arr = coh_arr[::-1, :]
+        else:
+            tf = (0.0, 1.0, 0.0, 0.0, 0.0, -1.0)
+        crs = _decode_crs_dataset(hf.get("spatial_ref"), default="EPSG:4326")
+
+    arr, coh_arr, tf = _crop_array_by_bounds(arr, tf, bounds, coh=coh_arr)
+    if coh_arr is not None:
+        coh_arr[~np.isfinite(arr)] = np.nan
+    return RasterProduct(
+        array=arr,
+        transform=tf,
+        crs=crs,
+        units=units,
+        coherence=coh_arr,
+        metadata={
+            "engine": "h5py-opera-disp",
+            "mission": "OPERA-DISP-S1",
+            "product_type": "DISP-S1",
+            "layer": layer,
+            "coherence_source": "opera_disp" if coh_arr is not None else None,
+            "stats": array_stats(arr),
+        },
+        product_path=str(p),
+    )
+
+
+def read_aria_gunw(
+    path: Union[str, Path],
+    *,
+    layer: str = "unwrappedPhase",
+    bounds: Optional[Tuple[float, float, float, float]] = None,
+) -> RasterProduct:
+    """Read an official NASA/JPL ARIA S1 GUNW NetCDF-4/HDF5 interferogram product."""
+    import h5py
+
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise FileNotFoundError(f"ARIA GUNW file not found: {p}")
+
+    base = "/science/grids/data"
+    with h5py.File(p, "r") as hf:
+        ds_path = f"{base}/{layer}"
+        if ds_path not in hf:
+            raise KeyError(f"Dataset '{ds_path}' not found in ARIA GUNW file: {p.name}")
+        ds = hf[ds_path]
+        arr = np.asarray(ds[()], dtype=np.float64)
+        fill = ds.attrs.get("_FillValue")
+        if fill is not None:
+            fv = float(fill[0] if np.ndim(fill) > 0 else fill)
+            if np.isfinite(fv):
+                arr = np.where(arr == fv, np.nan, arr)
+
+        coh_arr: Optional[np.ndarray] = None
+        coh_ds = hf.get(f"{base}/coherence") or hf.get(f"{base}/unfilteredCoherence")
+        if coh_ds is not None and tuple(coh_ds.shape) == tuple(arr.shape):
+            coh_arr = np.clip(np.asarray(coh_ds[()], dtype=np.float64), 0.0, 1.0)
+
+        x_ds = hf.get(f"{base}/longitude") or hf.get(f"{base}/x") or hf.get("longitude") or hf.get("x")
+        y_ds = hf.get(f"{base}/latitude") or hf.get(f"{base}/y") or hf.get("latitude") or hf.get("y")
+        if x_ds is not None and y_ds is not None:
+            tf, flip_y = _grid_from_xy_coords(x_ds[()], y_ds[()])
+            if flip_y:
+                arr = arr[::-1, :]
+                if coh_arr is not None:
+                    coh_arr = coh_arr[::-1, :]
+        else:
+            tf = (0.0, 1.0, 0.0, 0.0, 0.0, -1.0)
+        crs = _decode_crs_dataset(hf.get(f"{base}/crs") or hf.get("spatial_ref"), default="EPSG:4326")
+
+    arr, coh_arr, tf = _crop_array_by_bounds(arr, tf, bounds, coh=coh_arr)
+    if coh_arr is not None:
+        coh_arr[~np.isfinite(arr)] = np.nan
+    return RasterProduct(
+        array=arr,
+        transform=tf,
+        crs=crs,
+        units="rad",
+        coherence=coh_arr,
+        metadata={
+            "engine": "h5py-aria-gunw",
+            "mission": "ARIA-S1-GUNW",
+            "product_type": "GUNW",
+            "layer": layer,
+            "coherence_source": "aria_gunw" if coh_arr is not None else None,
+            "stats": array_stats(arr),
+        },
+        product_path=str(p),
+    )
+
+
+def _dispatch_hdf5_or_nc(
+    path: Path,
+    *,
+    bounds: Optional[Tuple[float, float, float, float]] = None,
+) -> RasterProduct:
+    import h5py
+
+    with h5py.File(path, "r") as hf:
+        if "/science/LSAR/GUNW" in hf:
+            is_nisar = True
+            is_aria = False
+            is_opera = False
+        elif "/science/grids/data/unwrappedPhase" in hf:
+            is_nisar = False
+            is_aria = True
+            is_opera = False
+        elif "displacement" in hf and "temporal_coherence" in hf:
+            is_nisar = False
+            is_aria = False
+            is_opera = True
+        else:
+            is_nisar = is_aria = is_opera = False
+
+    if is_nisar:
+        return read_nisar_gunw(path, bounds=bounds)
+    if is_aria:
+        return read_aria_gunw(path, bounds=bounds)
+    if is_opera:
+        return read_opera_disp(path, bounds=bounds)
+    return _read_hdf5(path)
+
+
 def read(
     path_or_href: Union[str, Path],
     polarization: str = "VV",
@@ -295,7 +614,7 @@ def read(
     bounds: Optional[Tuple[float, float, float, float]] = None,
     zero_is_nodata: bool = False,
 ) -> RasterProduct:
-    """Read a GeoTIFF/COG/URL (real or complex SLC), MintPy HDF5, or Sentinel-1 .zip/.SAFE."""
+    """Read a GeoTIFF/COG/URL (real or complex SLC), MintPy/NISAR HDF5, OPERA/ARIA NetCDF-4, or Sentinel-1 .zip/.SAFE."""
     raw = str(path_or_href).strip()
     if not raw:
         raise ValueError("Input dataset path cannot be empty.")
@@ -309,8 +628,8 @@ def read(
     suffix = p.suffix.lower()
     if suffix in (".tif", ".tiff", ".cog", ".vrt", ".img"):
         return _read_rasterio(str(p), is_remote=False, bounds=bounds, zero_is_nodata=zero_is_nodata)
-    if suffix in (".h5", ".he5", ".hdf5"):
-        return _read_hdf5(p)
+    if suffix in (".h5", ".he5", ".hdf5", ".nc", ".nc4"):
+        return _dispatch_hdf5_or_nc(p, bounds=bounds)
     if suffix == ".zip":
         return _read_s1_zip(p, polarization=polarization, subswath=subswath)
     if p.is_dir() and suffix == ".safe":
@@ -441,6 +760,20 @@ def write_geotiff(product: RasterProduct, out_path: Union[str, Path]) -> Path:
         compress="lzw",
     ) as dst:
         dst.write(arr, 1)
+        from . import __version__
+
+        tags: Dict[str, str] = {
+            "SOFTWARE": "sarlab",
+            "SARLAB_VERSION": str(__version__),
+            "UNITS": str(product.units or ""),
+        }
+        if product.metadata.get("engine"):
+            tags["ENGINE"] = str(product.metadata["engine"])
+        if product.s1_metadata.get("wavelength_m") is not None:
+            tags["WAVELENGTH_M"] = str(product.s1_metadata["wavelength_m"])
+        if "is_detrended_residual" in product.metadata:
+            tags["IS_DETRENDED_RESIDUAL"] = str(bool(product.metadata["is_detrended_residual"]))
+        dst.update_tags(**tags)
     return dst_path
 
 
@@ -482,7 +815,10 @@ __all__ = [
     "load_gacos_ztd",
     "parse_s1_annotation_xml",
     "read",
+    "read_aria_gunw",
     "read_interferogram",
+    "read_nisar_gunw",
+    "read_opera_disp",
     "write_geojson",
     "write_geotiff",
 ]

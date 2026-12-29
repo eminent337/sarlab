@@ -498,3 +498,235 @@ def test_atmospheric_correction_honors_explicit_doin_elevation() -> None:
     assert res.metadata["method_applied"] == "phase_elevation_and_ramp"
 
 
+def test_sbas_timeseries_irregular_dates_wls_reference_and_hdf5(tmp_path: Path) -> None:
+    import h5py
+
+    dates = ["2025-01-01", "2025-01-07", "2025-01-19", "2025-02-12"]  # 6, 12, 24 day intervals
+    t_days = np.array([0.0, 6.0, 18.0, 42.0])
+    t_yr = t_days / 365.25
+    pairs = [(0, 1), (1, 2), (2, 3), (0, 2), (1, 3)]
+
+    h, w = 20, 24
+    yy, xx = np.mgrid[0:h, 0:w]
+    true_vel = -40.0 * np.exp(-(((xx - 12) ** 2 + (yy - 10) ** 2) / 30.0))  # mm/yr relative to corner (0,0)
+    true_vel -= true_vel[0, 0]
+    tf = (14.75, 0.01, 0.0, 37.95, 0.0, -0.01)
+
+    ifgs = []
+    for i, (a, b) in enumerate(pairs):
+        # Add constant offset per interferogram to prove reference point subtraction removes it
+        d_mm = true_vel * (t_yr[b] - t_yr[a]) + (i + 1) * 5.0
+        coh = np.full((h, w), 0.9 if i < 4 else 0.7, dtype=np.float64)
+        ifgs.append(sar.RasterProduct(array=d_mm, coherence=coh, transform=tf, units="mm"))
+
+    ts = sar.sbas_timeseries(
+        ifgs,
+        date_pairs=pairs,
+        dates=dates,
+        reference_point=(0, 0),
+        weighting="coherence",
+    )
+    assert isinstance(ts, sar.TimeSeriesProduct)
+    assert ts.shape == (4, h, w)
+    assert ts.metadata["is_connected"] is True
+    assert ts.metadata["solver"] == "sbas-wls"
+    assert float(np.max(np.abs(ts.velocity - true_vel))) < 1e-2
+    assert float(np.max(np.abs(ts.displacement[0]))) < 1e-6
+    assert float(np.nanmean(ts.temporal_coherence)) > 0.999
+
+    pt = ts.point_timeseries(14.75 + 12.5 * 0.01, 37.95 - 10.5 * 0.01)
+    assert pt["row"] == 10 and pt["col"] == 12
+    assert pt["velocity_mm_yr"] == pytest.approx(float(true_vel[10, 12]), abs=0.05)
+
+    h5_path = ts.save_hdf5(tmp_path / "ts.h5")
+    with h5py.File(h5_path, "r") as hf:
+        assert hf["timeseries"].shape == (4, h, w)
+        assert hf["velocity"].shape == (h, w)
+        assert hf["velocityStd"].shape == (h, w)
+        assert hf["temporalCoherence"].shape == (h, w)
+        assert hf.attrs["SOFTWARE"] == "sarlab"
+        assert hf.attrs["REF_Y"] == 0 and hf.attrs["REF_X"] == 0
+
+    vel_prod = ts.to_velocity_product()
+    assert vel_prod.units == "mm/yr"
+    assert vel_prod.metadata["dataset"] == "velocity"
+
+
+def test_sbas_disconnected_network_uses_nsbas_regularization() -> None:
+    dates = ["2025-01-01", "2025-01-13", "2025-01-25", "2025-02-06"]
+    pairs = [(0, 1), (2, 3)]  # Missing bridge (1, 2) -> 2 components
+    dt_yr = 12.0 / 365.25
+    true_vel = np.full((12, 12), -20.0, dtype=np.float64)
+    ifgs = [
+        sar.RasterProduct(array=true_vel * dt_yr, units="mm"),
+        sar.RasterProduct(array=true_vel * dt_yr, units="mm"),
+    ]
+    ts = sar.sbas_invert(ifgs, date_pairs=pairs, dates=dates, return_timeseries=True)
+    assert isinstance(ts, sar.TimeSeriesProduct)
+    assert ts.metadata["network_components"] == 2
+    assert ts.metadata["is_connected"] is False
+    assert ts.metadata["solver"] == "nsbas-regularized"
+    assert np.all(np.isfinite(ts.velocity))
+
+
+def test_network_loop_closure_discovers_triangles_and_flags_bad_pair() -> None:
+    pairs = [(0, 1), (1, 2), (0, 2), (2, 3), (1, 3)]  # 2 closed triangles: (0,1,2) & (1,2,3)
+    base_val = [1.0, 2.0, 3.0, 0.5, 2.5]
+    ifgs = []
+    for idx, v in enumerate(base_val):
+        arr = np.full((24, 24), v + 0.3 * idx, dtype=np.float64)
+        if idx == 1:
+            arr[6:18, 6:18] += 2.0 * np.pi  # Inject unwrap error in pair (1,2), shared by both triangles
+        ifgs.append(sar.RasterProduct(array=arr, units="rad"))
+
+    qa = sar.network_loop_closure(ifgs, pairs, tolerance_rad=1.5, remove_offset=True)
+    assert qa["triangle_count"] == 2
+    assert qa["failed_triangles"] == 2
+    assert qa["passed"] is False
+    assert 1 in qa["flagged_interferograms"]
+
+
+def test_spatiotemporal_filter_suppresses_turbulent_aps_preserves_signal() -> None:
+    rng = np.random.default_rng(7)
+    dates = ["2025-01-01", "2025-01-13", "2025-01-25", "2025-02-06", "2025-02-18", "2025-03-02"]
+    t_yr = (np.arange(len(dates)) * 12.0) / 365.25
+    h, w = 32, 32
+    yy, xx = np.mgrid[0:h, 0:w]
+    vel = -30.0 * np.exp(-(((xx - 16) ** 2 + (yy - 16) ** 2) / 25.0))
+    disp_true = vel[None, :, :] * t_yr[:, None, None]
+
+    # Inject broad, temporally uncorrelated atmospheric blobs (zero at epoch 0)
+    aps = np.zeros_like(disp_true)
+    for ti in range(1, len(dates)):
+        blob = ndimage.gaussian_filter(rng.normal(0.0, 20.0, size=(h, w)), sigma=6.0)
+        aps[ti] = blob
+    ts_noisy = sar.TimeSeriesProduct(
+        dates=dates,
+        displacement=disp_true + aps,
+        velocity=vel,
+        velocity_std=np.zeros((h, w)),
+        temporal_coherence=np.ones((h, w)),
+    )
+    ts_clean = sar.spatiotemporal_filter(ts_noisy, spatial_sigma_px=3.0, temporal_sigma_days=25.0)
+    assert ts_clean.metadata["spatiotemporal_filtered"] is True
+    err_before = float(np.sqrt(np.mean((ts_noisy.displacement[1:] - disp_true[1:]) ** 2)))
+    err_after = float(np.sqrt(np.mean((ts_clean.displacement[1:] - disp_true[1:]) ** 2)))
+    assert err_after < err_before
+
+
+def test_los_decompose_per_pixel_enu_recovers_varying_incidence() -> None:
+    h, w = 24, 30
+    inc_a = np.deg2rad(np.linspace(30.0, 46.0, w))[None, :] * np.ones((h, 1))
+    inc_d = np.deg2rad(np.linspace(45.0, 29.0, w))[None, :] * np.ones((h, 1))
+    az_a, az_d = math.radians(-13.0), math.radians(-167.0)
+
+    ea, na, ua = -np.sin(inc_a) * math.cos(az_a), np.sin(inc_a) * math.sin(az_a), np.cos(inc_a)
+    ed, nd, ud = -np.sin(inc_d) * math.cos(az_d), np.sin(inc_d) * math.sin(az_d), np.cos(inc_d)
+
+    true_u = -25.0
+    true_e = 15.0
+    asc = sar.RasterProduct(array=ea * true_e + ua * true_u, units="mm/yr")
+    desc = sar.RasterProduct(array=ed * true_e + ud * true_u, units="mm/yr")
+
+    vert = sar.los_decompose(
+        asc,
+        desc,
+        asc_enu=(sar.RasterProduct(ea), sar.RasterProduct(na), sar.RasterProduct(ua)),
+        desc_enu=(sar.RasterProduct(ed), sar.RasterProduct(nd), sar.RasterProduct(ud)),
+        output_component="vertical",
+    )
+    east = sar.los_decompose(
+        asc,
+        desc,
+        asc_enu=(sar.RasterProduct(ea), sar.RasterProduct(na), sar.RasterProduct(ua)),
+        desc_enu=(sar.RasterProduct(ed), sar.RasterProduct(nd), sar.RasterProduct(ud)),
+        output_component="east",
+    )
+    assert vert.metadata["per_pixel_enu"] is True
+    assert float(np.nanmax(np.abs(vert.array - true_u))) < 1e-6
+    assert float(np.nanmax(np.abs(east.array - true_e))) < 1e-6
+
+
+def test_multimission_readers_and_geotiff_provenance_tags(tmp_path: Path) -> None:
+    import h5py
+
+    h, w = 16, 20
+    x = np.linspace(14.0, 14.19, w)
+    y = np.linspace(37.5, 37.65, h)  # Ascending y to verify auto north-up flip
+
+    # 1. NISAR GUNW
+    nisar_p = tmp_path / "NISAR_L2_GUNW.h5"
+    with h5py.File(nisar_p, "w") as hf:
+        g = hf.create_group("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/HH")
+        g.create_dataset("unwrappedPhase", data=np.full((h, w), 2.5, dtype=np.float32))
+        g.create_dataset("coherenceMagnitude", data=np.full((h, w), 0.85, dtype=np.float32))
+        ug = hf["/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram"]
+        ug.create_dataset("xCoordinates", data=x)
+        ug.create_dataset("yCoordinates", data=y)
+        ug.create_dataset("projection", data=np.int32(32633))
+    pn = sar.read(nisar_p)
+    assert pn.metadata["mission"] == "NISAR"
+    assert pn.crs == "EPSG:32633"
+    assert pn.s1_metadata["wavelength_m"] == pytest.approx(sar.NISAR_LBAND_WAVELENGTH_M, abs=1e-6)
+    assert pn.coherence is not None and float(np.nanmean(pn.coherence)) == pytest.approx(0.85, abs=1e-4)
+
+    # 2. OPERA DISP-S1
+    opera_p = tmp_path / "OPERA_DISP_S1.nc"
+    with h5py.File(opera_p, "w") as hf:
+        ds = hf.create_dataset("displacement", data=np.full((h, w), -0.02, dtype=np.float32))
+        ds.attrs["units"] = "meters"
+        hf.create_dataset("temporal_coherence", data=np.full((h, w), 0.91, dtype=np.float32))
+        hf.create_dataset("x", data=x)
+        hf.create_dataset("y", data=y[::-1])
+        sr = hf.create_dataset("spatial_ref", data=np.int32(0))
+        sr.attrs["epsg_code"] = 32611
+    po = sar.read(opera_p)
+    assert po.metadata["mission"] == "OPERA-DISP-S1"
+    assert po.crs == "EPSG:32611"
+    assert po.units == "meters"
+    assert float(np.nanmean(po.array)) == pytest.approx(-0.02, abs=1e-5)
+
+    # 3. ARIA S1 GUNW
+    aria_p = tmp_path / "S1-GUNW.nc"
+    with h5py.File(aria_p, "w") as hf:
+        g = hf.create_group("/science/grids/data")
+        g.create_dataset("unwrappedPhase", data=np.full((h, w), -1.2, dtype=np.float32))
+        g.create_dataset("coherence", data=np.full((h, w), 0.77, dtype=np.float32))
+        g.create_dataset("longitude", data=x)
+        g.create_dataset("latitude", data=y[::-1])
+    pa = sar.read(aria_p)
+    assert pa.metadata["mission"] == "ARIA-S1-GUNW"
+    assert pa.units == "rad"
+    assert float(np.nanmean(pa.array)) == pytest.approx(-1.2, abs=1e-5)
+
+    # 4. GeoTIFF CF/provenance tags
+    out_tif = sar.write_geotiff(pn, tmp_path / "prov.tif")
+    with rasterio.open(out_tif) as src:
+        tags = src.tags()
+        assert tags["SOFTWARE"] == "sarlab"
+        assert tags["SARLAB_VERSION"] == sar.__version__
+        assert tags["UNITS"] == "rad"
+        assert float(tags["WAVELENGTH_M"]) == pytest.approx(sar.NISAR_LBAND_WAVELENGTH_M, abs=1e-6)
+
+
+def test_goldstein_float32_and_tiled_snaphu() -> None:
+    yy, xx = np.mgrid[0:64, 0:64]
+    true_phase = -4.5 * np.exp(-(((xx - 32) ** 2 + (yy - 32) ** 2) / (2 * 9.0 ** 2)))
+    wrapped = np.angle(np.exp(1j * true_phase))
+    ifg = sar.RasterProduct(array=wrapped, coherence=np.full((64, 64), 0.9), units="rad")
+
+    f32 = sar.goldstein_filter(ifg, alpha=0.75, adaptive=True, fft_size=32, device="cpu", dtype="float32")
+    f64 = sar.goldstein_filter(ifg, alpha=0.75, adaptive=True, fft_size=32, device="cpu", dtype="float64")
+    assert f32.metadata["working_dtype"] == "float32"
+    diff = float(np.nanmax(np.abs(np.angle(np.exp(1j * (f32.array - f64.array))))))
+    assert diff < 1e-4
+
+    if sar.probe_tops_backends()["snaphu"]:
+        unw = sar.phase_unwrap(ifg, mode="snaphu", ntiles=(2, 2), tile_overlap=16, nproc=1, output_units="rad")
+        assert unw.metadata["snaphu_ntiles"] == [2, 2]
+        assert unw.metadata["snaphu_nproc"] == 1
+        err = (unw.array - np.nanmedian(unw.array)) - (true_phase - np.nanmedian(true_phase))
+        assert float(np.nanmax(np.abs(err))) < 0.05
+
+
+

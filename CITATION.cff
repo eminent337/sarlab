@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use sarlab in scientific research or engineering workflows, please cite it using the metadata below."
+title: "sarlab: Zero-SNAP Native Python SAR & InSAR Processing Engine"
+type: software
+authors:
+  - name: "Sarlab Contributors"
+version: 0.2.0
+date-released: 2026-12-29
+license: Apache-2.0
+repository-code: "https://github.com/eminent337/sarlab"
+url: "https://pypi.org/project/sarlab/"
+keywords:
+  - sar
+  - insar
+  - sentinel-1
+  - nisar
+  - sbas
+  - phase-unwrapping
+  - remote-sensing
+  - geodesy

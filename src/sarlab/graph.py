@@ -250,6 +250,12 @@ class Graph:
             elif "goldstein" in op:
                 prod = insar.goldstein_filter(_r(0), alpha=float(p.get("alpha", 0.75)), adaptive=bool(p.get("adaptive", True)), fft_size=int(p.get("fftSize", 64)), device=str(p.get("device", "auto")))
             elif op in ("phase-unwrap", "snaphuunwrap") or "unwrap" in op:
+                raw_tiles = str(p.get("ntiles", "1,1")).split(",")
+                ntiles_t = (
+                    (int(raw_tiles[0]), int(raw_tiles[1]))
+                    if len(raw_tiles) == 2
+                    else (1, 1)
+                )
                 prod = insar.phase_unwrap(
                     _r(0),
                     mode=str(p.get("unwrapMode") or p.get("mode") or "auto"),
@@ -258,6 +264,8 @@ class Graph:
                     output_units=str(p.get("outputUnits", "rad")),
                     max_iterations=int(p.get("maxIterations", 40)),
                     cost=str(p.get("cost", "smooth")),
+                    ntiles=ntiles_t,
+                    nproc=int(p.get("nproc", 1)),
                 )
             elif op == "loop-closure-check":
                 prod = insar.loop_closure_check(_r(0), _r(1), _r(2), tolerance_rad=float(p.get("toleranceRad", 1.5)))

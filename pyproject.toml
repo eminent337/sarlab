@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sarlab"
-version = "0.1.4"
+version = "0.2.0"
 description = "Zero-SNAP, zero-Java native Python SAR & InSAR processing engine with optional CUDA GPU acceleration"
 readme = "README.md"
 license = "Apache-2.0"
@@ -33,6 +33,7 @@ mcf = ["snaphu>=0.4.0"]
 gpu = ["torch>=2.1"]
 tops = ["pygmtsar>=2025.1", "dolphin>=1.0"]
 dev = ["pytest>=8.0", "shapely>=2.0"]
+docs = ["mkdocs>=1.6", "mkdocs-material>=9.5"]
 all = ["sarlab[mcf,dev]"]
 
 [project.urls]

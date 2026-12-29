@@ -1,0 +1,14 @@
+site_name: sarlab
+site_description: Zero-SNAP native Python SAR & InSAR processing engine
+site_url: https://github.com/eminent337/sarlab
+repo_url: https://github.com/eminent337/sarlab
+theme:
+  name: material
+  palette:
+    scheme: slate
+    primary: teal
+nav:
+  - Overview: index.md
+  - Quickstart: quickstart.md
+  - InSAR Engineering Guide: insar-guide.md
+  - Benchmarks & Validation: benchmarks.md

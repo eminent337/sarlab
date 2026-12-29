@@ -27,7 +27,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_unw = sub.add_parser("unwrap", help="Unwrap a wrapped phase GeoTIFF.")
     p_unw.add_argument("input", help="Input wrapped phase raster.")
     p_unw.add_argument("-o", "--output", required=True, help="Output unwrapped GeoTIFF.")
+    p_unw.add_argument("--coherence", default=None, help="Optional coherence raster (auto-scales uint8 0..255).")
     p_unw.add_argument("--mode", default="auto", choices=["auto", "snaphu", "Weighted-PCG", "DCT-Poisson"])
+    p_unw.add_argument("--cost", default="smooth", choices=["smooth", "defo", "topo"])
+    p_unw.add_argument("--ntiles", default="1,1", help="SNAPHU tile grid as rows,cols (e.g. 2,2).")
+    p_unw.add_argument("--nproc", type=int, default=1, help="Worker processes for tiled SNAPHU.")
     p_unw.add_argument("--units", default="mm", choices=["mm", "rad"])
 
     p_orb = sub.add_parser("orbit-info", help="Inspect a Sentinel-1 POEORB/RESORB .EOF file.")
@@ -46,8 +50,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.command == "unwrap":
-        prod = io.read(args.input)
-        unw = insar.phase_unwrap(prod, mode=args.mode, output_units=args.units)
+        if args.coherence:
+            prod = io.read_interferogram(args.input, args.coherence)
+        else:
+            prod = io.read(args.input)
+        tile_parts = [int(x.strip()) for x in str(args.ntiles).split(",")]
+        ntiles = (tile_parts[0], tile_parts[1]) if len(tile_parts) == 2 else (1, 1)
+        unw = insar.phase_unwrap(
+            prod,
+            mode=args.mode,
+            output_units=args.units,
+            cost=args.cost,
+            ntiles=ntiles,
+            nproc=args.nproc,
+        )
         out_path = io.write_geotiff(unw, args.output)
         print(json.dumps({"output": str(out_path), "engine": unw.metadata.get("engine"), "units": unw.units, "stats": unw.stats()}, indent=2))
         return 0

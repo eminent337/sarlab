@@ -9,9 +9,12 @@ from .insar import (
     interferogram,
     loop_closure_check,
     los_decompose,
+    network_loop_closure,
     phase_unwrap,
     ps_extract,
     sbas_invert,
+    sbas_timeseries,
+    spatiotemporal_filter,
     topo_phase_removal,
 )
 from .io import (
@@ -19,7 +22,10 @@ from .io import (
     load_gacos_ztd,
     parse_s1_annotation_xml,
     read,
+    read_aria_gunw,
     read_interferogram,
+    read_nisar_gunw,
+    read_opera_disp,
     write_geojson,
     write_geotiff,
 )
@@ -44,6 +50,7 @@ from .sar import (
 from .tops import prepare_tops_slc_pair, probe_tops_backends
 from .types import (
     LOSGeometry,
+    NISAR_LBAND_WAVELENGTH_M,
     OrbitStateVector,
     OrbitTrack,
     RasterProduct,
@@ -51,16 +58,18 @@ from .types import (
     S1_DESCENDING,
     SENTINEL1_WAVELENGTH_M,
     SPEED_OF_LIGHT_M_S,
+    TimeSeriesProduct,
     VectorProduct,
 )
 
-__version__ = "0.1.4"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
     "Graph",
     "GraphNode",
     "LOSGeometry",
+    "NISAR_LBAND_WAVELENGTH_M",
     "OrbitStateVector",
     "OrbitTrack",
     "RasterProduct",
@@ -69,6 +78,7 @@ __all__ = [
     "SENTINEL1_WAVELENGTH_M",
     "SPEED_OF_LIGHT_M_S",
     "SUPPORTED_OPERATORS",
+    "TimeSeriesProduct",
     "VectorProduct",
     "align_to_grid",
     "atmospheric_correction",
@@ -89,6 +99,7 @@ __all__ = [
     "loop_closure_check",
     "los_decompose",
     "multilook",
+    "network_loop_closure",
     "parse_poeorb_eof",
     "parse_s1_annotation_xml",
     "phase_unwrap",
@@ -96,9 +107,14 @@ __all__ = [
     "probe_tops_backends",
     "ps_extract",
     "read",
+    "read_aria_gunw",
     "read_interferogram",
+    "read_nisar_gunw",
+    "read_opera_disp",
     "s1_burst_subset",
     "sbas_invert",
+    "sbas_timeseries",
+    "spatiotemporal_filter",
     "speckle_filter",
     "subset",
     "terrain_correct",

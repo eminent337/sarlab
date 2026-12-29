@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
 
     steps:
       - uses: actions/checkout@v4
@@ -21,16 +21,17 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install sarlab + snaphu MCF + test deps
+      - name: Install package and test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[mcf,dev]" build
+          if [ "${{ matrix.python-version }}" = "3.11" ] || [ "${{ matrix.python-version }}" = "3.12" ]; then
+            pip install ".[mcf,dev]"
+          else
+            pip install ".[dev]"
+          fi
 
-      - name: Run CLI info check
+      - name: Run CLI health check
         run: sarlab info
 
-      - name: Run scientific benchmark tests
-        run: pytest tests/test_sarlab.py -v
-
-      - name: Build wheel and sdist
-        run: python -m build
+      - name: Run test suite
+        run: pytest -v

@@ -2,12 +2,13 @@
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/eminent337/sarlab/blob/main/examples/sarlab_real_insar_benchmark.ipynb)
 [![PyPI version](https://img.shields.io/pypi/v/sarlab.svg)](https://pypi.org/project/sarlab/)
+[![CI](https://github.com/eminent337/sarlab/actions/workflows/ci.yml/badge.svg)](https://github.com/eminent337/sarlab/actions/workflows/ci.yml)
 
 Zero-SNAP, zero-Java native Python **SAR & InSAR** processing engine with optional **PyTorch-CUDA GPU acceleration** and pure-C Stanford `snaphu` MCF unwrapping.
 
 ## Features
 - **Zero Java / zero `gpt` install:** runs natively on NumPy, SciPy, Rasterio, and h5py.
-- **23 real operators** across I/O (including `read_interferogram` with windowed `bounds` reads, `0.0` nodata masking, and automatic `uint8` coherence scaling), Sentinel-1 metadata & burst cropping, SAR preprocessing, SAR analytics (flood, CCD, dual-pol indices), interferometry (complex $S_1 \cdot S_2^*$, DEM topo removal, Baran–Goldstein adaptive filtering, coherence-weighted PCG + masked pure-C Stanford `snaphu` MCF unwrapping, offset-aware LiCSBAS/MintPy loop-closure QA, Doin/GACOS atmospheric correction), and deformation (MintPy-matched SBAS SVD inversion, 2-D LOS decomposition with formal covariance, PS extraction).
+- **23+ real operators** across I/O (`read_interferogram`, native `read_nisar_gunw`, `read_opera_disp`, `read_aria_gunw`, HTTP range-request `bounds` reads, `0.0` nodata masking, automatic `uint8` coherence scaling), Sentinel-1 metadata & burst cropping, SAR preprocessing, SAR analytics (flood, CCD, dual-pol indices), interferometry (complex $S_1 \cdot S_2^*$, DEM topo removal, Baran–Goldstein adaptive filtering with `float32` memory-safe mode, coherence-weighted PCG + tiled multi-core masked pure-C Stanford `snaphu` MCF unwrapping, offset-aware `network_loop_closure` QA, Doin/GACOS atmospheric correction), and deformation (variable-date MintPy/LiCSBAS SBAS WLS + NSBAS `TimeSeriesProduct`, `spatiotemporal_filter`, per-pixel ENU `los_decompose` with formal covariance, 2D stratified PS extraction).
 - **Transparent CUDA GPU acceleration (`device="auto"`):** batched `torch.fft.fft2` / `ifft2` for Baran–Goldstein phase filtering and FFT sub-pixel coregistration when a CUDA GPU is present (Colab T4/L4/A100), falling back cleanly to SciPy CPU everywhere else.
 - **Real Sentinel-1 POEORB/RESORB `.EOF` parsing** with piecewise **cubic Hermite orbit interpolation** (`< 5 mm` midpoint position error) and ECEF perpendicular baseline $B_\perp$.
 - **Functional API + Fluent `Graph` API + GraphXML + `sarlab` CLI.**
@@ -93,6 +94,8 @@ sarlab orbit-info S1A_OPER_AUX_POEORB_OPOD_20250101.EOF
 | **1024×1024 FFT Coregister** (Tesla T4) | **`0.278s` GPU vs `0.360s` CPU (`1.29×` speedup), identical `(dx=+3.1114, dy=-2.4997)`** |
 | **Mount Etna 2018 Eruption Real Wrapped Phase** (`20181222_20181228`, `400×500` px) | Baran–Goldstein **`1,939 → 979` residues (`49.5%` drop)**; masked `snaphu-py-mcf` vs COMET-LiCSAR: **`r = 0.9996`, `RMSE = 0.172 rad (0.76 mm)`** over `138,437` high-coh px |
 | **Mount Etna 2026 Real Closed Triangle + DEM** (`20261018–20261030`, `400×500` px) | Baran–Goldstein **`5,495 → 100` residues (`98.2%` drop)**; `snaphu-py-mcf`: **`r = 0.9956`, `RMSE = 0.167 rad (0.74 mm)`**; triangle closure **`passed=True` (`RMS = 0.232 rad`, `0.282%` bad)**; Doin DEM std **`1.648 → 1.137 rad`** |
+| **Mount Etna 6-Pair Variable-Date SBAS Network** (`20261012–20261105`, 6d+12d) | **`4/4` triangles passed** (`RMS 0.328–0.577 rad`); `sbas-wls` **`gamma_temp = 0.9845`**; spatiotemporal APS std **`17.25 → 3.11 mm` (`82%` reduction)** |
+| **Mount Etna ASC+DESC Per-Pixel ENU Plate Motion** (`044A` + `124D`, `118,751` px) | Exact Eurasian plate recovery: **`V = -2.00 ± 2.66 mm/yr`, `E = +22.96 ± 3.58 mm/yr`** |
 
 ## Benchmarks & Standards Alignment
 | Stage | Reference Standard |

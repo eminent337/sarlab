@@ -16,6 +16,7 @@ from .types import (
     S1_DESCENDING,
     SENTINEL1_WAVELENGTH_M,
     RasterProduct,
+    TimeSeriesProduct,
     VectorProduct,
     array_stats,
 )
@@ -196,6 +197,7 @@ def goldstein_filter(
     adaptive: bool = True,
     fft_size: int = 64,
     device: str = "auto",
+    dtype: str = "auto",
 ) -> RasterProduct:
     """Baran-Goldstein (2003) coherence-adaptive 2-D FFT spectral phase filter."""
     from scipy.fft import fft2, ifft2
@@ -209,7 +211,12 @@ def goldstein_filter(
     h, w = phase.shape
     patch = max(8, min(int(fft_size), h, w))
     step = max(4, patch // 2)
-    phasor = np.where(valid, np.exp(1j * np.nan_to_num(phase, nan=0.0)), 0.0)
+    dt_mode = str(dtype or "auto").strip().lower()
+    use_f32 = dt_mode == "float32" or (dt_mode == "auto" and h * w > 4_000_000)
+    working_dtype = "float32" if use_f32 else "float64"
+    c_dtype = np.complex64 if use_f32 else np.complex128
+    r_dtype = np.float32 if use_f32 else np.float64
+    phasor = np.where(valid, np.exp(1j * np.nan_to_num(phase, nan=0.0)), 0.0).astype(c_dtype, copy=False)
 
     rows = list(range(0, max(1, h - patch + 1), step))
     cols = list(range(0, max(1, w - patch + 1), step))
@@ -222,10 +229,10 @@ def goldstein_filter(
         out, mean_alpha = goldstein_patches_cuda(phasor, coh, rows, cols, patch, alpha_max, use_adaptive)
         compute_backend = "torch-cuda"
     else:
-        acc = np.zeros((h, w), dtype=np.complex128)
-        wt = np.zeros((h, w), dtype=np.float64)
-        win1d = np.hanning(patch)
-        win2d = np.outer(win1d, win1d) + 1e-6
+        acc = np.zeros((h, w), dtype=c_dtype)
+        wt = np.zeros((h, w), dtype=r_dtype)
+        win1d = np.hanning(patch).astype(r_dtype)
+        win2d = np.outer(win1d, win1d) + r_dtype(1e-6)
         alphas_used: List[float] = []
         for r0 in rows:
             for c0 in cols:
@@ -242,10 +249,10 @@ def goldstein_filter(
                 mag = np.abs(spec)
                 mm = float(np.max(mag))
                 filt_blk = ifft2(spec * np.power(mag / mm, a_eff)) if mm > 1e-12 else blk
-                acc[r0 : r0 + patch, c0 : c0 + patch] += filt_blk * win2d
+                acc[r0 : r0 + patch, c0 : c0 + patch] += (filt_blk * win2d).astype(c_dtype, copy=False)
                 wt[r0 : r0 + patch, c0 : c0 + patch] += win2d
 
-        out = np.angle(acc / np.maximum(wt, 1e-12))
+        out = np.angle(acc / np.maximum(wt, r_dtype(1e-12))).astype(np.float64)
         mean_alpha = float(np.mean(alphas_used)) if alphas_used else alpha_max
         compute_backend = "scipy-cpu"
 
@@ -255,6 +262,7 @@ def goldstein_filter(
         units="rad",
         engine="sarlab-baran-goldstein",
         compute_backend=compute_backend,
+        working_dtype=working_dtype,
         alpha=alpha_max,
         adaptive=use_adaptive,
         mean_alpha_applied=round(mean_alpha, 4),
@@ -306,8 +314,11 @@ def phase_unwrap(
     tolerance: float = 1e-4,
     nlooks: float = 5.0,
     cost: str = "smooth",
+    ntiles: Tuple[int, int] = (1, 1),
+    tile_overlap: int = 0,
+    nproc: int = 1,
 ) -> RasterProduct:
-    """Unwrap phase via pure-C Stanford ``snaphu`` MCF or Coherence-Weighted PCG."""
+    """Unwrap phase via pure-C Stanford ``snaphu`` MCF (optionally tiled) or Coherence-Weighted PCG."""
     raw = np.asarray(ifg.array, dtype=np.float64)
     valid = np.isfinite(raw)
     wrapped = np.nan_to_num(raw, nan=0.0)
@@ -324,6 +335,9 @@ def phase_unwrap(
     )
     unwrap_mode = mode.strip().lower()
     snaphu_cost = str(cost or "smooth").strip().lower()
+    tile_cfg = (max(1, int(ntiles[0])), max(1, int(ntiles[1])))
+    proc_cfg = max(1, int(nproc))
+    overlap_cfg = max(0, int(tile_overlap))
     pcg_iters = 0
     used_snaphu = False
 
@@ -339,6 +353,9 @@ def phase_unwrap(
                 nlooks=float(nlooks),
                 cost=snaphu_cost,
                 mask=valid,
+                ntiles=tile_cfg,
+                tile_overlap=overlap_cfg,
+                nproc=proc_cfg,
             )
             unwrapped = np.asarray(unw_raw, dtype=np.float64)
             engine = "snaphu-py-mcf"
@@ -437,6 +454,8 @@ def phase_unwrap(
     }
     if used_snaphu:
         unw_meta["snaphu_cost"] = snaphu_cost
+        unw_meta["snaphu_ntiles"] = list(tile_cfg)
+        unw_meta["snaphu_nproc"] = proc_cfg
     return ifg.with_array(
         out_arr,
         units=units,
@@ -484,6 +503,107 @@ def loop_closure_check(
         passed=bool(pct < 5.0),
         stats=array_stats(closure),
     )
+
+
+def network_loop_closure(
+    interferograms: List[RasterProduct],
+    date_pairs: List[Tuple[int, int]],
+    *,
+    tolerance_rad: float = 1.5,
+    remove_offset: bool = True,
+) -> Dict[str, Any]:
+    """Run LiCSBAS-style loop-closure QA across every closed triangle in an SBAS network."""
+    if len(interferograms) != len(date_pairs):
+        raise ValueError("interferograms and date_pairs must have the same length.")
+
+    edge_map: Dict[Tuple[int, int], Tuple[int, float]] = {}
+    nodes: set[int] = set()
+    for idx, (a, b) in enumerate(date_pairs):
+        ia, ib = int(a), int(b)
+        if ia == ib:
+            continue
+        nodes.add(ia)
+        nodes.add(ib)
+        if ia < ib:
+            edge_map[(ia, ib)] = (idx, 1.0)
+        else:
+            edge_map[(ib, ia)] = (idx, -1.0)
+
+    def _signed_ifg(i: int, j: int) -> Tuple[int, RasterProduct]:
+        idx, sign = edge_map[(i, j)]
+        prod = interferograms[idx]
+        if sign < 0:
+            prod = prod.with_array(-np.asarray(prod.array, dtype=np.float64))
+        return idx, prod
+
+    sorted_nodes = sorted(nodes)
+    triangles: List[Dict[str, Any]] = []
+    pair_rms_acc: Dict[int, List[float]] = {i: [] for i in range(len(interferograms))}
+    pair_fail_counts: Dict[int, int] = {i: 0 for i in range(len(interferograms))}
+
+    for ni in range(len(sorted_nodes)):
+        i = sorted_nodes[ni]
+        for nj in range(ni + 1, len(sorted_nodes)):
+            j = sorted_nodes[nj]
+            if (i, j) not in edge_map:
+                continue
+            for nk in range(nj + 1, len(sorted_nodes)):
+                k = sorted_nodes[nk]
+                if (j, k) not in edge_map or (i, k) not in edge_map:
+                    continue
+                idx12, p12 = _signed_ifg(i, j)
+                idx23, p23 = _signed_ifg(j, k)
+                idx13, p13 = _signed_ifg(i, k)
+                lc = loop_closure_check(
+                    p12,
+                    p23,
+                    p13,
+                    tolerance_rad=tolerance_rad,
+                    remove_offset=remove_offset,
+                )
+                rms = float(lc.metadata["rms_closure_rad"])
+                passed = bool(lc.metadata["passed"])
+                pair_ids = [idx12, idx23, idx13]
+                for pid in pair_ids:
+                    pair_rms_acc[pid].append(rms)
+                    if not passed:
+                        pair_fail_counts[pid] += 1
+                triangles.append({
+                    "nodes": [i, j, k],
+                    "pair_indices": pair_ids,
+                    "rms_closure_rad": rms,
+                    "nonzero_ambiguity_pct": float(lc.metadata["nonzero_ambiguity_pct"]),
+                    "reference_offset_rad": float(lc.metadata["reference_offset_rad"]),
+                    "passed": passed,
+                })
+
+    per_ifg_rms = {
+        pid: round(float(np.mean(vals)), 6)
+        for pid, vals in pair_rms_acc.items()
+        if vals
+    }
+    passed_count = sum(1 for t in triangles if t["passed"])
+    failed_count = len(triangles) - passed_count
+
+    flagged: List[int] = []
+    if failed_count > 0:
+        max_fail = max(pair_fail_counts.values())
+        if max_fail > 0:
+            # Flag interferograms appearing in the most failed triangles (or > mean RMS among failing pairs)
+            candidates = [pid for pid, cnt in pair_fail_counts.items() if cnt == max_fail]
+            if len(candidates) > 1:
+                candidates.sort(key=lambda pid: per_ifg_rms.get(pid, 0.0), reverse=True)
+            flagged = sorted(candidates)
+
+    return {
+        "triangle_count": len(triangles),
+        "passed_triangles": passed_count,
+        "failed_triangles": failed_count,
+        "triangles": triangles,
+        "per_interferogram_rms_rad": per_ifg_rms,
+        "flagged_interferograms": flagged,
+        "passed": failed_count == 0,
+    }
 
 
 def atmospheric_correction(
@@ -601,59 +721,378 @@ def atmospheric_correction(
     )
 
 
+def _parse_iso_dates(dates: List[str]) -> Tuple[List[str], np.ndarray]:
+    """Parse YYYYMMDD or YYYY-MM-DD strings into normalized ISO dates and relative days."""
+    from datetime import datetime
+
+    parsed: List[datetime] = []
+    norm: List[str] = []
+    for raw in dates:
+        s = str(raw).strip()
+        if len(s) == 8 and s.isdigit():
+            dt = datetime.strptime(s, "%Y%m%d")
+        else:
+            dt = datetime.strptime(s[:10], "%Y-%m-%d")
+        parsed.append(dt)
+        norm.append(dt.strftime("%Y-%m-%d"))
+    t0 = parsed[0]
+    days = np.array([(dt - t0).total_seconds() / 86400.0 for dt in parsed], dtype=np.float64)
+    return norm, days
+
+
+def _count_network_components(n_nodes: int, pairs: List[Tuple[int, int]]) -> int:
+    adj: Dict[int, List[int]] = {i: [] for i in range(n_nodes)}
+    for a, b in pairs:
+        if 0 <= a < n_nodes and 0 <= b < n_nodes:
+            adj[a].append(b)
+            adj[b].append(a)
+    seen: set[int] = set()
+    comps = 0
+    for node in range(n_nodes):
+        if node in seen:
+            continue
+        comps += 1
+        stack = [node]
+        seen.add(node)
+        while stack:
+            cur = stack.pop()
+            for nb in adj[cur]:
+                if nb not in seen:
+                    seen.add(nb)
+                    stack.append(nb)
+    return comps
+
+
+def _fit_linear_velocity(
+    disp: np.ndarray, t_yr: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
+    """OLS linear velocity (mm/yr) and formal standard error (mm/yr) along axis 0."""
+    t_count, h, w = disp.shape
+    y = disp.reshape(t_count, -1)
+    valid_px = np.all(np.isfinite(y), axis=0)
+    vel_flat = np.full(h * w, np.nan, dtype=np.float64)
+    vstd_flat = np.full(h * w, np.nan, dtype=np.float64)
+    if t_count >= 2 and np.any(valid_px):
+        dt = t_yr - float(np.mean(t_yr))
+        sxx = float(np.sum(dt * dt))
+        if sxx > 1e-18:
+            yv = y[:, valid_px]
+            ym = np.mean(yv, axis=0, keepdims=True)
+            dy = yv - ym
+            slope = (dt[:, None] * dy).sum(axis=0) / sxx
+            vel_flat[valid_px] = slope
+            if t_count >= 3:
+                resid = dy - dt[:, None] * slope[None, :]
+                dof = float(max(t_count - 2, 1))
+                vstd_flat[valid_px] = np.sqrt(np.sum(resid * resid, axis=0) / (dof * sxx))
+            else:
+                vstd_flat[valid_px] = 0.0
+    return vel_flat.reshape(h, w), vstd_flat.reshape(h, w)
+
+
 def sbas_invert(
     interferograms: List[RasterProduct],
     date_pairs: Optional[List[Tuple[int, int]]] = None,
     dt_days: float = 12.0,
-) -> RasterProduct:
-    """MintPy-matched SBAS minimum-norm velocity SVD inversion + temporal coherence."""
+    *,
+    dates: Optional[List[str]] = None,
+    reference_point: Optional[Tuple[int, int]] = None,
+    reference_lonlat: Optional[Tuple[float, float]] = None,
+    auto_reference: bool = False,
+    weighting: str = "uniform",
+    nsbas_gamma: Optional[float] = None,
+    return_timeseries: bool = False,
+) -> Union[RasterProduct, TimeSeriesProduct]:
+    """MintPy / LiCSBAS-grade SBAS inversion (variable dates, WLS, NSBAS, time series)."""
+    from datetime import datetime, timedelta
+    from rasterio.transform import Affine
     from scipy import linalg
 
     if not interferograms:
         raise ValueError("sbas_invert requires at least 1 interferogram.")
-    if len(interferograms) == 1:
+    if len(interferograms) == 1 and not return_timeseries:
         p = interferograms[0]
         return p.with_array(p.array.copy(), engine="sarlab-sbas-stats", stats=array_stats(p.array))
 
     ref = interferograms[0]
-    stack = np.stack([np.asarray(ref.array, dtype=np.float64)] + [align_to_grid(u, ref).astype(np.float64) for u in interferograms[1:]], axis=0)
+    stack = np.stack(
+        [np.asarray(ref.array, dtype=np.float64)]
+        + [align_to_grid(u, ref).astype(np.float64) for u in interferograms[1:]],
+        axis=0,
+    )
     m, h, w = stack.shape
     wl = float(ref.s1_metadata.get("wavelength_m") or SENTINEL1_WAVELENGTH_M)
+    rad_to_mm = (wl * 1000.0) / (4.0 * np.pi)
+    mm_to_rad = 1.0 / rad_to_mm
     if ref.units.lower() == "mm":
-        stack_mm = stack
-        stack_rad = stack * (4.0 * np.pi) / (wl * 1000.0)
+        stack_mm = stack.copy()
+        stack_rad = stack * mm_to_rad
     else:
-        stack_rad = stack
-        stack_mm = stack * (wl * 1000.0) / (4.0 * np.pi)
+        stack_rad = stack.copy()
+        stack_mm = stack * rad_to_mm
 
-    pairs = list(date_pairs) if date_pairs and len(date_pairs) == m else [(i, i + 1) for i in range(m)]
-    num_int = max(1, max(max(a, b) for a, b in pairs))
-    dt_yr = float(dt_days) / 365.25
+    pairs = [(int(a), int(b)) for a, b in date_pairs] if date_pairs and len(date_pairs) == m else [(i, i + 1) for i in range(m)]
+    num_epochs = max(2, max(max(a, b) for a, b in pairs) + 1)
+    num_int = num_epochs - 1
+
+    if dates is not None:
+        if len(dates) != num_epochs:
+            raise ValueError(f"Expected {num_epochs} dates for pairs up to index {num_epochs - 1}, got {len(dates)}.")
+        norm_dates, t_days = _parse_iso_dates(dates)
+    else:
+        t0 = datetime(2025, 1, 1)
+        norm_dates = [(t0 + timedelta(days=float(i) * float(dt_days))).strftime("%Y-%m-%d") for i in range(num_epochs)]
+        t_days = np.arange(num_epochs, dtype=np.float64) * float(dt_days)
+
+    t_yr = t_days / 365.25
+    dt_yr_vec = np.diff(t_yr)
+    if np.any(dt_yr_vec <= 0):
+        raise ValueError("Acquisition dates must be strictly increasing.")
+
+    # Reference point selection and per-interferogram datum subtraction
+    ref_pt: Optional[Tuple[int, int]] = None
+    if reference_lonlat is not None:
+        aff = Affine.from_gdal(*ref.transform)
+        c_f, r_f = (~aff) @ (float(reference_lonlat[0]), float(reference_lonlat[1]))
+        r_ref = max(0, min(h - 1, int(np.floor(r_f))))
+        c_ref = max(0, min(w - 1, int(np.floor(c_f))))
+        ref_pt = (r_ref, c_ref)
+    elif reference_point is not None:
+        r_ref = max(0, min(h - 1, int(reference_point[0])))
+        c_ref = max(0, min(w - 1, int(reference_point[1])))
+        ref_pt = (r_ref, c_ref)
+    elif auto_reference:
+        valid_all = np.all(np.isfinite(stack_mm), axis=0)
+        coh_stack = [
+            align_to_grid(RasterProduct(array=u.coherence, transform=u.transform, crs=u.crs), ref)
+            if u.coherence is not None
+            else None
+            for u in interferograms
+        ]
+        if any(c is not None for c in coh_stack):
+            cs = np.stack([np.nan_to_num(c, nan=0.0) for c in coh_stack if c is not None], axis=0)
+            score = np.where(valid_all, np.mean(cs, axis=0), -1.0)
+            flat_idx = int(np.argmax(score))
+            if score.ravel()[flat_idx] >= 0:
+                ref_pt = (flat_idx // w, flat_idx % w)
+        if ref_pt is None and np.any(valid_all):
+            vr, vc = np.where(valid_all)
+            dist2 = (vr - h / 2.0) ** 2 + (vc - w / 2.0) ** 2
+            pick = int(np.argmin(dist2))
+            ref_pt = (int(vr[pick]), int(vc[pick]))
+
+    if ref_pt is not None:
+        rr, rc = ref_pt
+        for i in range(m):
+            val = stack_mm[i, rr, rc]
+            if np.isfinite(val):
+                stack_mm[i] -= val
+                stack_rad[i] -= val * mm_to_rad
+
+    # Network connectivity check
+    components = _count_network_components(num_epochs, pairs)
+    is_connected = components == 1
+
+    # Design matrix B (m, num_int) for irregular acquisition intervals
     b_mat = np.zeros((m, num_int), dtype=np.float64)
     for row_i, (a, b) in enumerate(pairs):
         lo, hi = min(a, b), max(a, b)
-        b_mat[row_i, lo:hi] = (1.0 if b >= a else -1.0) * dt_yr
+        sign = 1.0 if b >= a else -1.0
+        b_mat[row_i, lo:hi] = sign * dt_yr_vec[lo:hi]
+
+    # Optional coherence weighting (WLS)
+    w_mode = str(weighting or "uniform").strip().lower()
+    if w_mode == "coherence":
+        ifg_weights = np.array(
+            [
+                max(float(np.nanmean(u.coherence)) ** 2, 0.05)
+                if (u.coherence is not None and np.isfinite(u.coherence).any())
+                else 0.5
+                for u in interferograms
+            ],
+            dtype=np.float64,
+        )
+    else:
+        ifg_weights = np.ones(m, dtype=np.float64)
+    sqrt_w = np.sqrt(ifg_weights)[:, None]
+
+    # Optional / automatic NSBAS regularization for disconnected networks
+    use_nsbas = (nsbas_gamma is not None and float(nsbas_gamma) > 0) or (not is_connected and nsbas_gamma is None)
+    gamma_val = float(nsbas_gamma) if (nsbas_gamma is not None and float(nsbas_gamma) > 0) else (1e-4 if use_nsbas else 0.0)
+    solver_name = "nsbas-regularized" if use_nsbas else ("sbas-wls" if w_mode == "coherence" else "sbas-svd")
+
+    b_weighted = b_mat * sqrt_w
+    if use_nsbas:
+        total_t = max(float(np.sum(dt_yr_vec)), 1e-9)
+        reg = gamma_val * (np.eye(num_int, dtype=np.float64) - np.outer(np.ones(num_int), dt_yr_vec) / total_t)
+        a_solve = np.vstack([b_weighted, reg])
+    else:
+        a_solve = b_weighted
 
     y = stack_mm.reshape(m, -1)
     valid_px = np.all(np.isfinite(y), axis=0)
-    vel_flat = np.full(h * w, np.nan, dtype=np.float64)
+    disp = np.full((num_epochs, h, w), np.nan, dtype=np.float64)
     tcoh_flat = np.full(h * w, np.nan, dtype=np.float64)
+    vel_map = np.full((h, w), np.nan, dtype=np.float64)
+    vstd_map = np.full((h, w), np.nan, dtype=np.float64)
+
     if np.any(valid_px):
-        v_rates, *_ = linalg.lstsq(b_mat, y[:, valid_px], cond=1e-5)
-        vel_flat[valid_px] = np.mean(v_rates, axis=0)
-        resid_rad = stack_rad.reshape(m, -1)[:, valid_px] - (b_mat @ v_rates) * (4.0 * np.pi) / (wl * 1000.0)
+        yv = y[:, valid_px] * sqrt_w
+        if use_nsbas:
+            rhs = np.vstack([yv, np.zeros((num_int, yv.shape[1]), dtype=np.float64)])
+        else:
+            rhs = yv
+        v_rates, *_ = linalg.lstsq(a_solve, rhs, cond=1e-5)
+
+        disp_flat = np.zeros((num_epochs, yv.shape[1]), dtype=np.float64)
+        disp_flat[1:, :] = np.cumsum(v_rates * dt_yr_vec[:, None], axis=0)
+        disp_full = disp.reshape(num_epochs, -1)
+        disp_full[:, valid_px] = disp_flat
+        disp = disp_full.reshape(num_epochs, h, w)
+
+        vel_map, vstd_map = _fit_linear_velocity(disp, t_yr)
+        resid_rad = stack_rad.reshape(m, -1)[:, valid_px] - (b_mat @ v_rates) * mm_to_rad
         tcoh_flat[valid_px] = np.abs(np.mean(np.exp(1j * resid_rad), axis=0))
 
-    vel_map = vel_flat.reshape(h, w)
     tcoh_map = tcoh_flat.reshape(h, w)
+    std_fin = vstd_map[np.isfinite(vstd_map)]
+    meta_out: Dict[str, Any] = {
+        "engine": "sarlab-sbas-svd",
+        "solver": solver_name,
+        "weighting": w_mode,
+        "dates": norm_dates,
+        "sbas_network_pairs": len(pairs),
+        "network_components": components,
+        "is_connected": is_connected,
+        "reference_point": list(ref_pt) if ref_pt is not None else None,
+        "nsbas_gamma": gamma_val if use_nsbas else None,
+        "velocity_std_mean_mm_yr": round(float(np.mean(std_fin)), 4) if std_fin.size else None,
+        "mean_temporal_coherence": round(float(np.nanmean(tcoh_map)), 4) if np.any(valid_px) else 0.0,
+        "stats": array_stats(vel_map),
+    }
+
+    if return_timeseries:
+        return TimeSeriesProduct(
+            dates=norm_dates,
+            displacement=disp,
+            velocity=vel_map,
+            velocity_std=vstd_map,
+            temporal_coherence=tcoh_map,
+            transform=ref.transform,
+            crs=ref.crs,
+            units="mm",
+            reference_point=ref_pt,
+            s1_metadata=dict(ref.s1_metadata),
+            metadata=meta_out,
+        )
+
     return ref.with_array(
         vel_map,
         units="mm/yr",
         coherence=tcoh_map,
-        engine="sarlab-sbas-svd",
-        sbas_network_pairs=len(pairs),
-        mean_temporal_coherence=round(float(np.nanmean(tcoh_map)), 4) if np.any(valid_px) else 0.0,
-        stats=array_stats(vel_map),
+        **meta_out,
+    )
+
+
+def sbas_timeseries(
+    interferograms: List[RasterProduct],
+    date_pairs: Optional[List[Tuple[int, int]]] = None,
+    dt_days: float = 12.0,
+    *,
+    dates: Optional[List[str]] = None,
+    reference_point: Optional[Tuple[int, int]] = None,
+    reference_lonlat: Optional[Tuple[float, float]] = None,
+    auto_reference: bool = True,
+    weighting: str = "coherence",
+    nsbas_gamma: Optional[float] = None,
+) -> TimeSeriesProduct:
+    """Convenience wrapper returning a full ``TimeSeriesProduct`` with auto-reference & WLS."""
+    result = sbas_invert(
+        interferograms,
+        date_pairs=date_pairs,
+        dt_days=dt_days,
+        dates=dates,
+        reference_point=reference_point,
+        reference_lonlat=reference_lonlat,
+        auto_reference=auto_reference,
+        weighting=weighting,
+        nsbas_gamma=nsbas_gamma,
+        return_timeseries=True,
+    )
+    assert isinstance(result, TimeSeriesProduct)
+    return result
+
+
+def spatiotemporal_filter(
+    ts: TimeSeriesProduct,
+    *,
+    spatial_sigma_px: float = 3.0,
+    temporal_sigma_days: float = 30.0,
+) -> TimeSeriesProduct:
+    """LiCSBAS Step 16 spatiotemporal APS filter (temporal high-pass + spatial low-pass)."""
+    from scipy import ndimage
+
+    _norm, t_days = _parse_iso_dates(ts.dates)
+    t_yr = t_days / 365.25
+    disp = np.asarray(ts.displacement, dtype=np.float64)
+    t_count, h, w = disp.shape
+
+    sig_t = max(float(temporal_sigma_days), 1e-3)
+    sig_s = max(float(spatial_sigma_px), 0.1)
+
+    # Temporal Gaussian low-pass along irregular acquisition dates
+    dt_mat = t_days[:, None] - t_days[None, :]
+    k_raw = np.exp(-0.5 * (dt_mat / sig_t) ** 2)
+    flat = disp.reshape(t_count, -1)
+    valid_t = np.isfinite(flat).astype(np.float64)
+    vals0 = np.nan_to_num(flat, nan=0.0)
+    num_lp = k_raw @ vals0
+    den_lp = k_raw @ valid_t
+    d_lp = np.where(den_lp > 1e-12, num_lp / np.maximum(den_lp, 1e-12), np.nan).reshape(t_count, h, w)
+    r_hp = disp - d_lp
+
+    # Spatial NaN-safe normalized Gaussian low-pass to isolate turbulent atmospheric delay
+    aps = np.full_like(disp, np.nan)
+    for ti in range(t_count):
+        slice_r = r_hp[ti]
+        mask = np.isfinite(slice_r).astype(np.float64)
+        if not np.any(mask):
+            continue
+        sm_num = ndimage.gaussian_filter(np.nan_to_num(slice_r, nan=0.0), sigma=sig_s, mode="nearest")
+        sm_den = ndimage.gaussian_filter(mask, sigma=sig_s, mode="nearest")
+        sm = np.where((mask > 0) & (sm_den > 1e-12), sm_num / np.maximum(sm_den, 1e-12), np.nan)
+        aps[ti] = sm
+
+    cleaned = disp - aps
+    # Re-reference cumulative displacement to first epoch
+    ref0 = cleaned[0:1].copy()
+    cleaned = cleaned - np.where(np.isfinite(ref0), ref0, 0.0)
+
+    fin_before = disp[1:][np.isfinite(disp[1:])]
+    fin_after = cleaned[1:][np.isfinite(cleaned[1:])]
+    vel_clean, vstd_clean = _fit_linear_velocity(cleaned, t_yr)
+
+    meta = {
+        **ts.metadata,
+        "spatiotemporal_filtered": True,
+        "spatial_sigma_px": sig_s,
+        "temporal_sigma_days": sig_t,
+        "aps_std_before_mm": round(float(np.std(fin_before)), 4) if fin_before.size else 0.0,
+        "aps_std_after_mm": round(float(np.std(fin_after)), 4) if fin_after.size else 0.0,
+        "stats": array_stats(vel_clean),
+    }
+    return TimeSeriesProduct(
+        dates=list(ts.dates),
+        displacement=cleaned,
+        velocity=vel_clean,
+        velocity_std=vstd_clean,
+        temporal_coherence=np.asarray(ts.temporal_coherence, dtype=np.float64).copy(),
+        transform=ts.transform,
+        crs=ts.crs,
+        units=ts.units,
+        reference_point=ts.reference_point,
+        s1_metadata=dict(ts.s1_metadata),
+        metadata=meta,
     )
 
 
@@ -664,24 +1103,54 @@ def los_decompose(
     geom_desc: Optional[LOSGeometry] = None,
     output_component: str = "vertical",
     sigma_los_mm_yr: float = 3.0,
+    *,
+    asc_enu: Optional[Tuple[RasterProduct, RasterProduct, RasterProduct]] = None,
+    desc_enu: Optional[Tuple[RasterProduct, RasterProduct, RasterProduct]] = None,
 ) -> RasterProduct:
-    """MintPy-verified ascending + descending 2-D ENU inversion with formal covariance."""
-    ga = geom_asc or S1_ASCENDING
-    gd = geom_desc or S1_DESCENDING
+    """MintPy-verified ascending + descending 2-D ENU inversion (scalar or per-pixel ENU rasters)."""
     asc = np.asarray(ascending.array, dtype=np.float64)
     desc = align_to_grid(descending, ascending).astype(np.float64)
 
-    ea, _na, ua = ga.unit_vector()
-    ed, _nd, ud = gd.unit_vector()
+    per_pixel = asc_enu is not None or desc_enu is not None
+    if asc_enu is not None:
+        ea = align_to_grid(asc_enu[0], ascending).astype(np.float64)
+        ua = align_to_grid(asc_enu[2], ascending).astype(np.float64)
+    else:
+        ea_s, _na_s, ua_s = (geom_asc or S1_ASCENDING).unit_vector()
+        ea = np.full_like(asc, ea_s)
+        ua = np.full_like(asc, ua_s)
+
+    if desc_enu is not None:
+        ed = align_to_grid(desc_enu[0], ascending).astype(np.float64)
+        ud = align_to_grid(desc_enu[2], ascending).astype(np.float64)
+    else:
+        ed_s, _nd_s, ud_s = (geom_desc or S1_DESCENDING).unit_vector()
+        ed = np.full_like(asc, ed_s)
+        ud = np.full_like(asc, ud_s)
+
     det = ua * ed - ea * ud
-    if abs(det) < 1e-4:
+    if not per_pixel and abs(float(det.ravel()[0])) < 1e-4:
         raise ValueError("Ascending and descending geometries are ill-conditioned for 2-D decomposition.")
 
-    valid = np.isfinite(asc) & np.isfinite(desc)
-    d_u = np.where(valid, (ed * asc - ea * desc) / det, np.nan)
-    d_e = np.where(valid, (-ud * asc + ua * desc) / det, np.nan)
-    sigma_u = float(sigma_los_mm_yr) * np.sqrt(ed * ed + ea * ea) / abs(det)
-    sigma_e = float(sigma_los_mm_yr) * np.sqrt(ud * ud + ua * ua) / abs(det)
+    valid = (
+        np.isfinite(asc)
+        & np.isfinite(desc)
+        & np.isfinite(ea)
+        & np.isfinite(ua)
+        & np.isfinite(ed)
+        & np.isfinite(ud)
+        & (np.abs(det) >= 1e-4)
+    )
+    safe_det = np.where(valid, det, 1.0)
+    d_u = np.where(valid, (ed * asc - ea * desc) / safe_det, np.nan)
+    d_e = np.where(valid, (-ud * asc + ua * desc) / safe_det, np.nan)
+    sigma_u_arr = np.where(valid, float(sigma_los_mm_yr) * np.sqrt(ed * ed + ea * ea) / np.abs(safe_det), np.nan)
+    sigma_e_arr = np.where(valid, float(sigma_los_mm_yr) * np.sqrt(ud * ud + ua * ua) / np.abs(safe_det), np.nan)
+
+    su_fin = sigma_u_arr[np.isfinite(sigma_u_arr)]
+    se_fin = sigma_e_arr[np.isfinite(sigma_e_arr)]
+    sigma_u_val = round(float(np.mean(su_fin)), 4) if su_fin.size else None
+    sigma_e_val = round(float(np.mean(se_fin)), 4) if se_fin.size else None
 
     comp = "east_mm_yr" if output_component.strip().lower() == "east" else "vertical_mm_yr"
     out = d_e if comp == "east_mm_yr" else d_u
@@ -691,8 +1160,9 @@ def los_decompose(
         keep_coherence=False,
         engine="sarlab-los-decomposition",
         component=comp,
-        vertical_std_mm_yr=round(float(sigma_u), 4),
-        east_std_mm_yr=round(float(sigma_e), 4),
+        per_pixel_enu=per_pixel,
+        vertical_std_mm_yr=sigma_u_val,
+        east_std_mm_yr=sigma_e_val,
         stats=array_stats(out),
     )
 
@@ -845,8 +1315,11 @@ __all__ = [
     "interferogram",
     "loop_closure_check",
     "los_decompose",
+    "network_loop_closure",
     "phase_unwrap",
     "ps_extract",
     "sbas_invert",
+    "sbas_timeseries",
+    "spatiotemporal_filter",
     "topo_phase_removal",
 ]
