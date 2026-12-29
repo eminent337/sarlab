@@ -274,6 +274,8 @@ class Graph:
                     apply_aps_filter=bool(p.get("applyApsFilter", True)),
                     output_crs=str(p.get("outputCrs", "EPSG:4326")),
                     geoid_offset_m=float(p.get("geoidOffsetM", 0.0)),
+                    auto_orbit=bool(p.get("autoOrbit", False)),
+                    device=str(p.get("device", "auto")),
                 )
                 if p.get("outputHdf5"):
                     ts.save_hdf5(str(p["outputHdf5"]))
@@ -295,6 +297,7 @@ class Graph:
                     polarization=str(p.get("polarization", "VV")),
                     primary_orbit_eof=p.get("primaryOrbitEof") or None,
                     secondary_orbit_eof=p.get("secondaryOrbitEof") or None,
+                    auto_orbit=bool(p.get("autoOrbit", False)),
                     burst_indices=bi_list,
                     bounds=bounds_t,  # type: ignore[arg-type]
                     apply_esd=bool(p.get("applyEsd", True)),
@@ -304,6 +307,7 @@ class Graph:
                     geocode=bool(p.get("geocode", True)),
                     output_crs=str(p.get("outputCrs", "EPSG:4326")),
                     geoid_offset_m=float(p.get("geoidOffsetM", 0.0)),
+                    device=str(p.get("device", "auto")),
                 )
             elif "interferogram" in op:
                 sec = ups[1] if len(ups) > 1 and isinstance(ups[1], RasterProduct) else None

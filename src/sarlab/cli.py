@@ -37,15 +37,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_orb = sub.add_parser("orbit-info", help="Inspect a Sentinel-1 POEORB/RESORB .EOF file.")
     p_orb.add_argument("eof", help="Path to .EOF orbit file.")
 
+    p_forb = sub.add_parser("fetch-orbit", help="Auto-download & cache ESA Sentinel-1 AUX_POEORB/RESORB .EOF file.")
+    p_forb.add_argument("mission", help="Sentinel-1 mission (S1A, S1B, S1C, S1D).")
+    p_forb.add_argument("sensing_time", help="UTC acquisition timestamp (ISO-8601).")
+    p_forb.add_argument("--type", dest="orbit_type", default="auto", choices=["auto", "POEORB", "RESORB"])
+    p_forb.add_argument("--cache-dir", default=None, help="Optional local cache directory.")
+
     p_tops = sub.add_parser("tops-ifg", help="Generate a geocoded interferogram directly from raw S1 TOPS .SAFE/.SAFE.zip.")
     p_tops.add_argument("primary", help="Primary Sentinel-1 SLC .SAFE or .SAFE.zip path.")
     p_tops.add_argument("secondary", help="Secondary Sentinel-1 SLC .SAFE or .SAFE.zip path.")
     p_tops.add_argument("--dem", required=True, help="DEM GeoTIFF path.")
     p_tops.add_argument("-o", "--output", required=True, help="Output wrapped interferogram GeoTIFF.")
-    p_tops.add_argument("--subswath", default="IW1", help="Subswath (IW1, IW2, IW3).")
+    p_tops.add_argument("--subswath", default="IW1", help="Subswath (IW1, IW2, IW3, IW1,IW2, or AUTO).")
     p_tops.add_argument("--pol", default="VV", help="Polarization (VV, VH, HH, HV).")
     p_tops.add_argument("--pri-eof", default=None, help="Optional primary AUX_POEORB/RESORB .EOF file.")
     p_tops.add_argument("--sec-eof", default=None, help="Optional secondary AUX_POEORB/RESORB .EOF file.")
+    p_tops.add_argument("--auto-orbit", action="store_true", help="Auto-download ESA AUX_POEORB/RESORB orbits.")
+    p_tops.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
     p_tops.add_argument("--bounds", default=None, help="AOI bounds as west,south,east,north.")
     p_tops.add_argument("--rg-looks", type=int, default=10, help="Range multilook factor.")
     p_tops.add_argument("--az-looks", type=int, default=2, help="Azimuth multilook factor.")
@@ -58,8 +66,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_stk.add_argument("-o", "--output", required=True, help="Output HDF5 time-series path (.h5).")
     p_stk.add_argument("--velocity-out", default=None, help="Optional output velocity GeoTIFF path.")
     p_stk.add_argument("--ps-out", default=None, help="Optional output PS points GeoJSON path.")
-    p_stk.add_argument("--subswath", default="IW1", help="Subswath (IW1, IW2, IW3).")
+    p_stk.add_argument("--subswath", default="IW1", help="Subswath (IW1, IW2, IW3, IW1,IW2, or AUTO).")
     p_stk.add_argument("--pol", default="VV", help="Polarization (VV, VH, HH, HV).")
+    p_stk.add_argument("--auto-orbit", action="store_true", help="Auto-download ESA AUX_POEORB/RESORB orbits.")
+    p_stk.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
     p_stk.add_argument("--bounds", default=None, help="AOI bounds as west,south,east,north.")
     p_stk.add_argument("--max-neighbors", type=int, default=2, help="SBAS sequential neighbor depth.")
     p_stk.add_argument("--rg-looks", type=int, default=10, help="Range multilook factor.")
@@ -120,6 +130,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 0
 
+    if args.command == "fetch-orbit":
+        eof_path = orbit.fetch_s1_orbit(
+            args.mission,
+            args.sensing_time,
+            orbit_type=args.orbit_type,
+            cache_dir=args.cache_dir,
+        )
+        print(json.dumps({"orbit_eof": str(eof_path)}, indent=2))
+        return 0
+
     if args.command == "tops-ifg":
         bounds_t = None
         if args.bounds:
@@ -134,11 +154,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             polarization=args.pol,
             primary_orbit_eof=args.pri_eof,
             secondary_orbit_eof=args.sec_eof,
+            auto_orbit=args.auto_orbit,
             bounds=bounds_t,
             apply_esd=not args.no_esd,
             rg_looks=args.rg_looks,
             az_looks=args.az_looks,
             geoid_offset_m=args.geoid_offset,
+            device=args.device,
         )
         out_path = io.write_geotiff(prod, args.output)
         print(
@@ -146,6 +168,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 {
                     "output": str(out_path),
                     "engine": prod.metadata.get("engine"),
+                    "subswaths": prod.metadata.get("subswaths_merged"),
                     "bursts": prod.metadata.get("bursts_processed"),
                     "esd": prod.metadata.get("esd"),
                     "stats": prod.stats(),
@@ -166,6 +189,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             args.dem,
             subswath=args.subswath,
             polarization=args.pol,
+            auto_orbit=args.auto_orbit,
             bounds=bounds_t,
             max_neighbors=args.max_neighbors,
             apply_esd=not args.no_esd,
@@ -173,6 +197,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             rg_looks=args.rg_looks,
             az_looks=args.az_looks,
             geoid_offset_m=args.geoid_offset,
+            device=args.device,
         )
         h5_path = ts.save_hdf5(args.output)
         summary = {

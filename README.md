@@ -51,22 +51,26 @@ sarlab.write_geotiff(unw, "deformation_mm.tif")
 ```python
 import sarlab
 
-# Two raw SLCs -> geocoded wrapped interferogram + coherence (with ESD + topo removal)
+# Two raw SLCs -> geocoded wrapped interferogram + coherence (auto ESA POEORB + AUTO subswath merge + GPU)
 ifg = sarlab.tops_interferogram(
     "S1C_20261024.SAFE.zip",
     "S1D_20261030.SAFE.zip",
     dem="copernicus_glo30.tif",
-    subswath="IW2",
+    subswath="AUTO",
+    auto_orbit=True,
     bounds=(14.92, 37.68, 15.08, 37.82),
     geoid_offset_m=41.5,
+    device="auto",
 )
 
 # Multi-date raw SLC stack -> full HDF5 deformation time series + velocity (one call)
 ts = sarlab.tops_stack(
     ["S1_d0.SAFE.zip", "S1_d1.SAFE.zip", "S1_d2.SAFE.zip", "S1_d3.SAFE.zip"],
     dem="copernicus_glo30.tif",
-    subswath="IW2",
+    subswath="AUTO",
+    auto_orbit=True,
     max_neighbors=2,
+    device="auto",
 )
 ts.save_hdf5("timeseries.h5")
 sarlab.write_geotiff(ts.to_velocity_product(), "velocity_mm_yr.tif")
@@ -108,8 +112,9 @@ result = g.run(output_dir="./outputs")
 sarlab info
 sarlab run pipeline.xml --out ./outputs
 sarlab unwrap wrapped.tif -o unwrapped_mm.tif --mode auto --units mm
-sarlab tops-ifg pri.SAFE.zip sec.SAFE.zip --dem dem.tif -o ifg.tif --subswath IW2
-sarlab tops-stack d0.SAFE.zip d1.SAFE.zip d2.SAFE.zip --dem dem.tif -o ts.h5 --velocity-out vel.tif --ps-out ps.geojson
+sarlab tops-ifg pri.SAFE.zip sec.SAFE.zip --dem dem.tif -o ifg.tif --subswath AUTO --auto-orbit --device auto
+sarlab tops-stack d0.SAFE.zip d1.SAFE.zip d2.SAFE.zip --dem dem.tif -o ts.h5 --subswath AUTO --auto-orbit --velocity-out vel.tif --ps-out ps.geojson
+sarlab fetch-orbit S1C 2026-10-24T05:04:00Z
 sarlab orbit-info S1A_OPER_AUX_POEORB_OPOD_20250101.EOF
 ```
 

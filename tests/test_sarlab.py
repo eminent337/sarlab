@@ -1456,6 +1456,170 @@ def test_tops_stack_end_to_end_multi_date_timeseries(tmp_path: Path) -> None:
     assert Path(res["outputs"][0]["path"]).is_file()
 
 
+def test_fetch_s1_orbit_cache_and_mocked_step_zip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import io as _io
+    import zipfile
+
+    eof_bytes, *_ = _make_circular_orbit_eof(t_step_s=10.0, count=6)
+    eof_name = "S1C_OPER_AUX_POEORB_OPOD_20261114T070844_V20261023T225942_20261025T005942.EOF"
+    zip_buf = _io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(eof_name, eof_bytes)
+    zip_bytes = zip_buf.getvalue()
+
+    calls: list[str] = []
+
+    def fake_get(url: str, timeout_s: float = 30.0) -> bytes:
+        calls.append(url)
+        if url.endswith("/"):
+            return f'<a href="{eof_name}.zip">{eof_name}.zip</a>'.encode("utf-8")
+        if url.endswith(".zip"):
+            return zip_bytes
+        raise FileNotFoundError(url)
+
+    monkeypatch.setattr("sarlab.orbit._http_get_bytes", fake_get)
+
+    cache_dir = tmp_path / "orbits"
+    p1 = sar.fetch_s1_orbit("Sentinel-1C", "2026-10-24T05:04:00Z", cache_dir=cache_dir)
+    assert p1.is_file()
+    assert p1.name == eof_name
+    assert len(calls) == 2
+
+    # Second lookup hits local cache with ZERO network calls
+    calls.clear()
+    p2 = sar.fetch_s1_orbit("S1C", "2026-10-24T05:04:00Z", cache_dir=cache_dir)
+    assert p2 == p1
+    assert calls == []
+
+    # Month-boundary check (day 1 checks previous month too)
+    p3_eof = "S1D_OPER_AUX_POEORB_OPOD_20261121T070000_V20261031T225942_20261102T005942.EOF"
+
+    def fake_get_boundary(url: str, timeout_s: float = 30.0) -> bytes:
+        calls.append(url)
+        if "/2026/10/" in url and url.endswith("/"):
+            return f'<a href="{p3_eof}">{p3_eof}</a>'.encode("utf-8")
+        if url.endswith("/"):
+            return b"<html></html>"
+        if url.endswith(p3_eof):
+            return eof_bytes
+        raise FileNotFoundError(url)
+
+    monkeypatch.setattr("sarlab.orbit._http_get_bytes", fake_get_boundary)
+    p3 = sar.fetch_s1_orbit("S1D", "2026-11-01T05:00:00Z", cache_dir=cache_dir)
+    assert p3.name == p3_eof
+    assert any("/2026/10/" in u for u in calls)
+
+
+def test_merge_tops_subswaths_eliminates_phase_seam() -> None:
+    h, w = 48, 80
+    yy, xx = np.mgrid[0:h, 0:w]
+    true_phase = 0.04 * xx + 0.02 * yy
+    tf = (14.8, 0.002, 0.0, 37.85, 0.0, -0.002)
+
+    p1_arr = np.full((h, w), np.nan, dtype=np.float64)
+    p2_arr = np.full((h, w), np.nan, dtype=np.float64)
+    c1_arr = np.full((h, w), np.nan, dtype=np.float64)
+    c2_arr = np.full((h, w), np.nan, dtype=np.float64)
+
+    # Subswath IW1 covers cols 0..48; IW2 covers cols 32..80 with a +0.85 rad inter-swath offset
+    p1_arr[:, :48] = np.angle(np.exp(1j * true_phase[:, :48]))
+    c1_arr[:, :48] = 0.88
+    p2_arr[:, 32:] = np.angle(np.exp(1j * (true_phase[:, 32:] + 0.85)))
+    c2_arr[:, 32:] = 0.90
+
+    iw1 = sar.RasterProduct(array=p1_arr, coherence=c1_arr, transform=tf, crs="EPSG:4326", units="rad", s1_metadata={"subswath": "IW1"})
+    iw2 = sar.RasterProduct(array=p2_arr, coherence=c2_arr, transform=tf, crs="EPSG:4326", units="rad", s1_metadata={"subswath": "IW2"})
+    merged = sar.merge_tops_subswaths([iw1, iw2], align_phase_offset=True, feather_px=10)
+
+    assert merged.metadata["subswaths_merged"] == ["IW1", "IW2"]
+    assert merged.metadata["subswath_phase_offsets_rad"][1] == pytest.approx(-0.85, abs=0.01)
+    assert np.all(np.isfinite(merged.array))
+    err = np.angle(np.exp(1j * (merged.array - true_phase)))
+    assert float(np.max(np.abs(err))) < 0.01
+
+
+def test_tops_interferogram_and_stack_multi_subswath_auto(tmp_path: Path) -> None:
+    xml_iw1, sw1 = _make_synthetic_two_burst_swath(lines_per_burst=40, samples_per_burst=40, overlap_lines=12)
+    xml_iw2 = xml_iw1.replace(b"<swath>IW1</swath>", b"<swath>IW2</swath>")
+    h_tot, w_tot = 80, 40
+    rng = np.random.default_rng(31)
+    base = (rng.normal(size=(h_tot, w_tot)) + 1j * rng.normal(size=(h_tot, w_tot))).astype(np.complex64)
+    base = (base / np.maximum(np.abs(base), 1e-6)).astype(np.complex64)
+
+    c_geo = sar.radar_to_geo(sw1, 0, np.array([30.0]), np.array([20.0]), dem=0.0)
+    c_lon, c_lat = float(c_geo["lon_deg"][0]), float(c_geo["lat_deg"][0])
+    d_step = 0.0005
+    dem_tif = tmp_path / "dem_multi.tif"
+    with rasterio.open(
+        dem_tif,
+        "w",
+        driver="GTiff",
+        height=40,
+        width=40,
+        count=1,
+        dtype="float32",
+        crs="EPSG:4326",
+        transform=from_origin(c_lon - 20 * d_step, c_lat + 20 * d_step, d_step, d_step),
+    ) as dst:
+        dst.write(np.zeros((40, 40), dtype=np.float32), 1)
+
+    def _write_dual_safe(name: str) -> Path:
+        safe = tmp_path / f"{name}.SAFE"
+        (safe / "annotation").mkdir(parents=True)
+        (safe / "measurement").mkdir(parents=True)
+        for sw_l, xbytes in (("iw1", xml_iw1), ("iw2", xml_iw2)):
+            (safe / "annotation" / f"s1c-{sw_l}-slc-vv-001.xml").write_bytes(xbytes)
+            with rasterio.open(
+                safe / "measurement" / f"s1c-{sw_l}-slc-vv-001.tiff",
+                "w",
+                driver="GTiff",
+                height=h_tot,
+                width=w_tot,
+                count=1,
+                dtype="complex64",
+                transform=from_origin(0.0, 0.0, 1.0, 1.0),
+            ) as dst:
+                dst.write(base, 1)
+        return safe
+
+    s0 = _write_dual_safe("S1C_M0")
+    s1 = _write_dual_safe("S1C_M1")
+    assert sar.discover_s1_subswaths(s0) == ["IW1", "IW2"]
+
+    ifg_m = sar.tops_interferogram(s0, s1, dem_tif, subswath="AUTO", rg_looks=4, az_looks=2, device="cpu")
+    assert ifg_m.metadata["subswaths_merged"] == ["IW1", "IW2"]
+    assert np.any(np.isfinite(ifg_m.array))
+
+    ts_m = sar.tops_stack(
+        [s0, s1],
+        dem_tif,
+        dates=["2026-10-01", "2026-10-13"],
+        subswath="IW1,IW2",
+        rg_looks=4,
+        az_looks=2,
+        apply_aps_filter=False,
+        device="cpu",
+    )
+    assert ts_m.metadata["subswaths_merged"] == ["IW1", "IW2"]
+    assert ts_m.shape == (2, 40, 40)
+
+
+def test_tops_device_cpu_auto_and_cuda_guard() -> None:
+    _, swath = _make_synthetic_two_burst_swath(lines_per_burst=40, samples_per_burst=40, overlap_lines=10)
+    ln = np.array([10.0, 20.0])
+    sp = np.array([5.0, 25.0])
+    g_cpu = sar.radar_to_geo(swath, 0, ln, sp, dem=100.0, device="cpu")
+    g_auto = sar.radar_to_geo(swath, 0, ln, sp, dem=100.0, device="auto")
+    assert np.allclose(g_cpu["lon_deg"], g_auto["lon_deg"], atol=1e-9)
+    assert np.allclose(g_cpu["lat_deg"], g_auto["lat_deg"], atol=1e-9)
+
+    if not sar.gpu_info()["cuda_available"]:
+        with pytest.raises(RuntimeError, match="CUDA"):
+            sar.radar_to_geo(swath, 0, ln, sp, dem=100.0, device="cuda")
+        with pytest.raises(RuntimeError, match="CUDA"):
+            sar.geo_to_radar(swath, g_cpu["lon_deg"], g_cpu["lat_deg"], g_cpu["height_m"], device="cuda")
+
+
 
 
 

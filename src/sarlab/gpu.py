@@ -112,9 +112,220 @@ def goldstein_patches_cuda(
     return out, mean_alpha
 
 
+def geo_to_radar_cuda(
+    t_orb: np.ndarray,
+    p_orb: np.ndarray,
+    v_orb: np.ndarray,
+    p_tgt: np.ndarray,
+    eta_init: np.ndarray,
+    t_min: float,
+    t_max: float,
+    max_iter: int = 10,
+    tol_s: float = 1e-9,
+    chunk_size: int = 500_000,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Batched ``torch.float64`` cubic Hermite PVA zero-Doppler Newton solver on CUDA."""
+    import torch  # type: ignore
+
+    n_pts = p_tgt.shape[0]
+    eta_out = np.empty(n_pts, dtype=np.float64)
+    pos_out = np.empty((n_pts, 3), dtype=np.float64)
+
+    with torch.no_grad():
+        tt = torch.as_tensor(np.asarray(t_orb, dtype=np.float64), device="cuda", dtype=torch.float64)
+        tp = torch.as_tensor(np.asarray(p_orb, dtype=np.float64), device="cuda", dtype=torch.float64)
+        tv = torch.as_tensor(np.asarray(v_orb, dtype=np.float64), device="cuda", dtype=torch.float64)
+        n_osv = tt.shape[0]
+
+        def _eval_pva(q: "torch.Tensor") -> Tuple["torch.Tensor", "torch.Tensor", "torch.Tensor"]:
+            idx = torch.searchsorted(tt, q, right=True) - 1
+            idx = torch.clamp(idx, 0, n_osv - 2)
+            t0 = tt[idx]
+            dt = tt[idx + 1] - t0
+            u = (q - t0) / dt
+            u2 = u * u
+            u3 = u2 * u
+            dt_c = dt.unsqueeze(1)
+            p0, p1 = tp[idx], tp[idx + 1]
+            v0, v1 = tv[idx], tv[idx + 1]
+
+            h00 = (2.0 * u3 - 3.0 * u2 + 1.0).unsqueeze(1)
+            h10 = (u3 - 2.0 * u2 + u).unsqueeze(1)
+            h01 = (-2.0 * u3 + 3.0 * u2).unsqueeze(1)
+            h11 = (u3 - u2).unsqueeze(1)
+
+            dh00 = (6.0 * u2 - 6.0 * u).unsqueeze(1)
+            dh10 = (3.0 * u2 - 4.0 * u + 1.0).unsqueeze(1)
+            dh01 = (-6.0 * u2 + 6.0 * u).unsqueeze(1)
+            dh11 = (3.0 * u2 - 2.0 * u).unsqueeze(1)
+
+            ddh00 = (12.0 * u - 6.0).unsqueeze(1)
+            ddh10 = (6.0 * u - 4.0).unsqueeze(1)
+            ddh01 = (-12.0 * u + 6.0).unsqueeze(1)
+            ddh11 = (6.0 * u - 2.0).unsqueeze(1)
+
+            pos = h00 * p0 + h10 * dt_c * v0 + h01 * p1 + h11 * dt_c * v1
+            vel = (dh00 * p0 + dh10 * dt_c * v0 + dh01 * p1 + dh11 * dt_c * v1) / dt_c
+            acc = (ddh00 * p0 + ddh10 * dt_c * v0 + ddh01 * p1 + ddh11 * dt_c * v1) / (dt_c * dt_c)
+            return pos, vel, acc
+
+        cs = max(1, int(chunk_size))
+        for s0 in range(0, n_pts, cs):
+            s1 = min(n_pts, s0 + cs)
+            tgt = torch.as_tensor(p_tgt[s0:s1], device="cuda", dtype=torch.float64)
+            eta = torch.as_tensor(eta_init[s0:s1], device="cuda", dtype=torch.float64)
+            for _ in range(max(1, int(max_iter))):
+                pos, vel, acc = _eval_pva(eta)
+                diff = pos - tgt
+                f = torch.sum(diff * vel, dim=1)
+                fp = torch.sum(vel * vel, dim=1) + torch.sum(diff * acc, dim=1)
+                safe_fp = torch.where(torch.abs(fp) > 1e-6, fp, torch.ones_like(fp))
+                step = torch.where(torch.abs(fp) > 1e-6, f / safe_fp, torch.zeros_like(f))
+                eta_next = torch.clamp(eta - step, float(t_min), float(t_max))
+                max_step = float(torch.max(torch.abs(eta_next - eta)).item())
+                eta = eta_next
+                if max_step < float(tol_s):
+                    break
+            pos_f, _vel_f, _acc_f = _eval_pva(eta)
+            eta_out[s0:s1] = eta.detach().cpu().numpy()
+            pos_out[s0:s1] = pos_f.detach().cpu().numpy()
+
+    return eta_out, pos_out
+
+
+def radar_to_geo_cuda(
+    pos_u: np.ndarray,
+    n_perp_u: np.ndarray,
+    c_perp_u: np.ndarray,
+    inv_idx: np.ndarray,
+    sr_all: np.ndarray,
+    dem_arr: Optional[np.ndarray],
+    dem_inv_abcdef: Optional[Tuple[float, float, float, float, float, float]],
+    re_init: float,
+    default_h: float,
+    geoid_offset_m: float,
+    max_iter: int = 12,
+    tol_m: float = 1e-3,
+    chunk_size: int = 500_000,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Batched ``torch.float64`` Range-Doppler-DEM Newton solver on CUDA (EPSG:4326 DEM)."""
+    import math
+    import torch  # type: ignore
+
+    wgs_a = 6378137.0
+    wgs_f = 1.0 / 298.257223563
+    wgs_b = wgs_a * (1.0 - wgs_f)
+    wgs_e2 = wgs_f * (2.0 - wgs_f)
+    wgs_ep2 = (wgs_a * wgs_a - wgs_b * wgs_b) / (wgs_b * wgs_b)
+    rad2deg = 180.0 / math.pi
+    deg2rad = math.pi / 180.0
+
+    n_pts = sr_all.shape[0]
+    lon_out = np.empty(n_pts, dtype=np.float64)
+    lat_out = np.empty(n_pts, dtype=np.float64)
+    h_out = np.empty(n_pts, dtype=np.float64)
+    xyz_out = np.empty((n_pts, 3), dtype=np.float64)
+
+    with torch.no_grad():
+        t_pos_u = torch.as_tensor(pos_u, device="cuda", dtype=torch.float64)
+        t_n_u = torch.as_tensor(n_perp_u, device="cuda", dtype=torch.float64)
+        t_c_u = torch.as_tensor(c_perp_u, device="cuda", dtype=torch.float64)
+        t_pnorm_u = torch.linalg.norm(t_pos_u, dim=1)
+        t_dem = (
+            torch.as_tensor(dem_arr, device="cuda", dtype=torch.float64)
+            if dem_arr is not None
+            else None
+        )
+        dh, dw = (t_dem.shape[0], t_dem.shape[1]) if t_dem is not None else (0, 0)
+
+        def _ecef_to_llh(xyz: "torch.Tensor") -> Tuple["torch.Tensor", "torch.Tensor", "torch.Tensor"]:
+            x, y, z = xyz[:, 0], xyz[:, 1], xyz[:, 2]
+            p = torch.hypot(x, y)
+            lon = torch.atan2(y, x)
+            th = torch.atan2(z * wgs_a, torch.clamp(p * wgs_b, min=1e-12))
+            st, ct = torch.sin(th), torch.cos(th)
+            lat = torch.atan2(z + wgs_ep2 * wgs_b * (st ** 3), p - wgs_e2 * wgs_a * (ct ** 3))
+            for _ in range(2):
+                sl = torch.sin(lat)
+                nc = wgs_a / torch.sqrt(1.0 - wgs_e2 * sl * sl)
+                cl = torch.cos(lat)
+                hv = torch.where(torch.abs(cl) > 1e-6, p / cl - nc, torch.abs(z) - wgs_b)
+                lat = torch.atan2(z, torch.clamp(p * (1.0 - wgs_e2 * nc / torch.clamp(nc + hv, min=1e-12)), min=1e-12))
+                lat = torch.where(p < 1e-6, torch.sign(z) * (math.pi * 0.5), lat)
+            sl = torch.sin(lat)
+            nc = wgs_a / torch.sqrt(1.0 - wgs_e2 * sl * sl)
+            cl = torch.cos(lat)
+            hv = torch.where(torch.abs(cl) > 1e-6, p / cl - nc, torch.abs(z) - wgs_b)
+            return lon * rad2deg, lat * rad2deg, hv
+
+        def _sample_dem(lon_d: "torch.Tensor", lat_d: "torch.Tensor") -> "torch.Tensor":
+            if t_dem is None or dem_inv_abcdef is None:
+                return torch.full_like(lon_d, float(default_h) + float(geoid_offset_m))
+            ia, ib, ic, id_, ie, if_ = dem_inv_abcdef
+            cols = torch.clamp((ia * lon_d + ib * lat_d + ic) - 0.5, 0.0, float(dw - 1))
+            rows = torch.clamp((id_ * lon_d + ie * lat_d + if_) - 0.5, 0.0, float(dh - 1))
+            c0 = torch.clamp(torch.floor(cols).long(), 0, dw - 1)
+            r0 = torch.clamp(torch.floor(rows).long(), 0, dh - 1)
+            c1 = torch.clamp(c0 + 1, 0, dw - 1)
+            r1 = torch.clamp(r0 + 1, 0, dh - 1)
+            fc = cols - c0.to(torch.float64)
+            fr = rows - r0.to(torch.float64)
+            v00 = t_dem[r0, c0]
+            v01 = t_dem[r0, c1]
+            v10 = t_dem[r1, c0]
+            v11 = t_dem[r1, c1]
+            h = (1.0 - fr) * ((1.0 - fc) * v00 + fc * v01) + fr * ((1.0 - fc) * v10 + fc * v11)
+            return h + float(geoid_offset_m)
+
+        cs = max(1, int(chunk_size))
+        for s0 in range(0, n_pts, cs):
+            s1 = min(n_pts, s0 + cs)
+            iu = torch.as_tensor(inv_idx[s0:s1], device="cuda", dtype=torch.long)
+            pos_c = t_pos_u[iu]
+            pn_c = t_pnorm_u[iu]
+            n_c = t_n_u[iu]
+            c_c = t_c_u[iu]
+            sr_c = torch.as_tensor(sr_all[s0:s1], device="cuda", dtype=torch.float64)
+            cos_t0 = torch.clamp(
+                (pn_c * pn_c + sr_c * sr_c - re_init * re_init) / torch.clamp(2.0 * pn_c * sr_c, min=1e-6),
+                -1.0,
+                1.0,
+            )
+            th = torch.acos(cos_t0)
+            for _ in range(max(1, int(max_iter))):
+                ct, st = torch.cos(th), torch.sin(th)
+                dir_v = ct.unsqueeze(1) * n_c + st.unsqueeze(1) * c_c
+                t_xyz = pos_c + sr_c.unsqueeze(1) * dir_v
+                lon_d, lat_d, h_e = _ecef_to_llh(t_xyz)
+                g = h_e - _sample_dem(lon_d, lat_d)
+                if float(torch.max(torch.abs(g)).item()) < float(tol_m):
+                    break
+                lr = lon_d * deg2rad
+                ar = lat_d * deg2rad
+                u_up = torch.stack([torch.cos(ar) * torch.cos(lr), torch.cos(ar) * torch.sin(lr), torch.sin(ar)], dim=1)
+                dt_dth = sr_c.unsqueeze(1) * (-st.unsqueeze(1) * n_c + ct.unsqueeze(1) * c_c)
+                dg = torch.sum(dt_dth * u_up, dim=1)
+                safe_dg = torch.where(torch.abs(dg) > 1.0, dg, torch.sign(dg + 1e-12))
+                step = torch.clamp(g / safe_dg, -0.05, 0.05)
+                th = torch.clamp(th - step, 1e-4, math.pi * 0.5)
+
+            ct, st = torch.cos(th), torch.sin(th)
+            dir_v = ct.unsqueeze(1) * n_c + st.unsqueeze(1) * c_c
+            t_xyz = pos_c + sr_c.unsqueeze(1) * dir_v
+            lon_d, lat_d, h_e = _ecef_to_llh(t_xyz)
+            lon_out[s0:s1] = lon_d.detach().cpu().numpy()
+            lat_out[s0:s1] = lat_d.detach().cpu().numpy()
+            h_out[s0:s1] = h_e.detach().cpu().numpy()
+            xyz_out[s0:s1] = t_xyz.detach().cpu().numpy()
+
+    return lon_out, lat_out, h_out, xyz_out
+
+
 __all__ = [
     "fft2_cross_power_cuda",
+    "geo_to_radar_cuda",
     "goldstein_patches_cuda",
     "gpu_info",
+    "radar_to_geo_cuda",
     "should_use_cuda",
 ]

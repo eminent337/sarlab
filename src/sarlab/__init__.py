@@ -33,6 +33,7 @@ from .io import (
 )
 from .orbit import (
     compute_perpendicular_baseline,
+    fetch_s1_orbit,
     interpolate_orbit_hermite,
     interpolate_orbit_hermite_pva,
     parse_poeorb_eof,
@@ -67,9 +68,11 @@ from .tops_geometry import (
 from .tops_insar import (
     DeburstGrid,
     deburst_tops,
+    discover_s1_subswaths,
     estimate_esd_shift,
     geocode_tops,
     match_tops_bursts,
+    merge_tops_subswaths,
     multilook_complex_interferogram,
     open_s1_tops_safe,
     read_s1_burst,
@@ -91,7 +94,7 @@ from .types import (
     VectorProduct,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "__version__",
@@ -124,9 +127,11 @@ __all__ = [
     "count_phase_residues",
     "deburst_tops",
     "deramp_burst",
+    "discover_s1_subswaths",
     "dualpol_indices",
     "ecef_to_llh",
     "estimate_esd_shift",
+    "fetch_s1_orbit",
     "flood_detect",
     "geo_to_radar",
     "geocode_tops",
@@ -140,6 +145,7 @@ __all__ = [
     "loop_closure_check",
     "los_decompose",
     "match_tops_bursts",
+    "merge_tops_subswaths",
     "multilook",
     "multilook_complex_interferogram",
     "network_loop_closure",

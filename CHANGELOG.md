@@ -3,6 +3,13 @@
 All notable changes to `sarlab` are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-29
+
+### Added
+- **Auto-download ESA Precise Orbits (`sarlab.fetch_s1_orbit`)**: cache-first zero-login downloader for Sentinel-1 `AUX_POEORB` / `AUX_RESORB` `.EOF` files from ESA STEP (`step.esa.int`) with NASA ASF fallback (`s1qc.asf.alaska.edu`), month-boundary handling, and `.EOF.zip` extraction. Live-verified on 2026 S1C (`3.68s`, `9,361` OSVs) & S1D (`4.12s`, `9,361` OSVs) with `< 1 ms` cache hits. Wired as `auto_orbit=True` in `tops_interferogram()`, `tops_stack()`, GraphXML (`autoOrbit`), and CLI (`sarlab fetch-orbit`, `--auto-orbit`).
+- **Multi-subswath merge (`IW1 + IW2 + IW3` / `"AUTO"`)**: added `discover_s1_subswaths()` and `merge_tops_subswaths()` with coherence-weighted inter-swath circular phase offset alignment and EDT feather blending in complex phasor space. Both `tops_interferogram()` and `tops_stack()` now accept `subswath="IW1,IW2"`, `["IW1", "IW2"]`, or `"AUTO"`/`"ALL"`.
+- **Optional CUDA GPU acceleration (`torch.float64`) for Level-1 TOPS**: added `geo_to_radar_cuda()` and `radar_to_geo_cuda()` in `sarlab.gpu` (full `float64` precision for ECEF meters & Unix epoch seconds) with `device="auto"|"cpu"|"cuda"` propagated across `geo_to_radar`, `radar_to_geo`, `resample_tops_burst`, `geocode_tops`, `tops_interferogram`, `tops_stack`, GraphXML, and CLI (`--device`).
+
 ## [0.3.0] - 2026-12-29
 
 ### Added

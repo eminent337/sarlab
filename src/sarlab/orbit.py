@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import re
+import urllib.error
+import urllib.request
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+import zipfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import List, Tuple, Union
+from typing import List, Optional, Tuple, Union
 
 import numpy as np
 
@@ -188,8 +192,201 @@ def interpolate_orbit_hermite_pva(
     return pos_out, vel_out, acc_out
 
 
+_EOF_NAME_RE = re.compile(
+    r"(S1[ABCD])_OPER_AUX_(POEORB|RESORB)_OPOD_(\d{8}T\d{6})_V(\d{8}T\d{6})_(\d{8}T\d{6})\.EOF(?:\.zip)?",
+    re.IGNORECASE,
+)
+
+
+def _normalize_s1_mission(mission: str) -> str:
+    raw = str(mission or "").strip().upper().replace("-", "").replace("_", "")
+    if raw in ("S1A", "SENTINEL1A"):
+        return "S1A"
+    if raw in ("S1B", "SENTINEL1B"):
+        return "S1B"
+    if raw in ("S1C", "SENTINEL1C"):
+        return "S1C"
+    if raw in ("S1D", "SENTINEL1D"):
+        return "S1D"
+    raise ValueError(f"Unsupported Sentinel-1 mission identifier: {mission!r}")
+
+
+def _parse_sensing_datetime(sensing_time: Union[str, datetime, float, int]) -> datetime:
+    if isinstance(sensing_time, datetime):
+        return sensing_time.astimezone(timezone.utc) if sensing_time.tzinfo else sensing_time.replace(tzinfo=timezone.utc)
+    if isinstance(sensing_time, (int, float, np.floating, np.integer)):
+        return datetime.fromtimestamp(float(sensing_time), tz=timezone.utc)
+    _iso, ts = _parse_utc(str(sensing_time))
+    return datetime.fromtimestamp(ts, tz=timezone.utc)
+
+
+def _parse_compact_utc(stamp: str) -> float:
+    return datetime.strptime(stamp, "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc).timestamp()
+
+
+def _parse_eof_validity(filename: str) -> Optional[Tuple[str, str, float, float, float]]:
+    """Return ``(mission, aux_type, gen_ts, v_start_s, v_end_s)`` or ``None``."""
+    m = _EOF_NAME_RE.search(filename)
+    if not m:
+        return None
+    mission = m.group(1).upper()
+    aux_type = m.group(2).upper()
+    gen_ts = _parse_compact_utc(m.group(3))
+    v_start = _parse_compact_utc(m.group(4))
+    v_end = _parse_compact_utc(m.group(5))
+    return mission, aux_type, gen_ts, v_start, v_end
+
+
+def _month_candidates(dt_utc: datetime) -> List[Tuple[int, int]]:
+    months = [(dt_utc.year, dt_utc.month)]
+    if dt_utc.day <= 2:
+        prev = dt_utc.replace(day=1) - timedelta(days=1)
+        months.append((prev.year, prev.month))
+    if dt_utc.day >= 28:
+        nxt = (dt_utc.replace(day=28) + timedelta(days=5)).replace(day=1)
+        months.append((nxt.year, nxt.month))
+    # Preserve order while deduplicating
+    out: List[Tuple[int, int]] = []
+    for ym in months:
+        if ym not in out:
+            out.append(ym)
+    return out
+
+
+def _http_get_bytes(url: str, timeout_s: float) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "sarlab/0.4.0"})
+    with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
+        return resp.read()
+
+
+def fetch_s1_orbit(
+    mission: str,
+    sensing_time: Union[str, datetime, float, int],
+    *,
+    orbit_type: str = "auto",
+    cache_dir: Optional[Union[str, Path]] = None,
+    timeout_s: float = 30.0,
+    pad_s: float = 300.0,
+) -> Path:
+    """Auto-download & cache ESA Sentinel-1 ``AUX_POEORB`` / ``AUX_RESORB`` ``.EOF`` orbit file.
+
+    Checks local cache first (100% offline-friendly), then queries:
+      1. ESA STEP public mirror (``step.esa.int/auxdata/orbits/Sentinel-1/...``, zero login)
+      2. NASA ASF public mirror (``s1qc.asf.alaska.edu/aux_poeorb|aux_resorb/``, zero login)
+    """
+    m_code = _normalize_s1_mission(mission)
+    dt_utc = _parse_sensing_datetime(sensing_time)
+    t_s = dt_utc.timestamp()
+    pad = float(pad_s)
+
+    mode = str(orbit_type or "auto").strip().upper()
+    if mode == "AUTO":
+        aux_types = ("POEORB", "RESORB")
+    elif mode in ("POEORB", "RESORB"):
+        aux_types = (mode,)
+    else:
+        raise ValueError(f"orbit_type must be 'auto', 'POEORB', or 'RESORB' (got {orbit_type!r}).")
+
+    cdir = Path(cache_dir).expanduser() if cache_dir is not None else (Path.home() / ".cache" / "sarlab" / "orbits")
+    cdir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Cache-first lookup (prefer POEORB over RESORB, newest generation timestamp)
+    for aux_t in aux_types:
+        cached_hits: List[Tuple[float, Path]] = []
+        for p in cdir.glob("*.EOF"):
+            parsed = _parse_eof_validity(p.name)
+            if parsed is None:
+                continue
+            pm, pa, gen_ts, vs, ve = parsed
+            if pm == m_code and pa == aux_t and vs <= (t_s - pad) and ve >= (t_s + pad):
+                cached_hits.append((gen_ts, p))
+        if cached_hits:
+            cached_hits.sort(key=lambda item: item[0], reverse=True)
+            return cached_hits[0][1]
+
+    errors: List[str] = []
+
+    def _download_and_save(file_url: str, raw_name: str) -> Path:
+        blob = _http_get_bytes(file_url, timeout_s=timeout_s)
+        if raw_name.lower().endswith(".zip"):
+            import io as _io
+
+            with zipfile.ZipFile(_io.BytesIO(blob), "r") as zf:
+                eof_member = next((n for n in zf.namelist() if n.upper().endswith(".EOF")), None)
+                if eof_member is None:
+                    raise ValueError(f"Orbit archive '{raw_name}' contains no .EOF entry.")
+                eof_bytes = zf.read(eof_member)
+                out_name = Path(eof_member).name
+        else:
+            eof_bytes = blob
+            out_name = Path(raw_name).name
+
+        # Validate XML before saving to cache
+        parse_poeorb_eof(eof_bytes)
+        out_path = cdir / out_name
+        tmp_path = cdir / f".{out_name}.tmp"
+        tmp_path.write_bytes(eof_bytes)
+        tmp_path.replace(out_path)
+        return out_path
+
+    # 2. Remote lookup: ESA STEP mirror first, then NASA ASF fallback
+    for aux_t in aux_types:
+        # 2a. ESA STEP monthly index
+        step_candidates: List[Tuple[float, str, str]] = []
+        for yr, mo in _month_candidates(dt_utc):
+            idx_url = f"https://step.esa.int/auxdata/orbits/Sentinel-1/{aux_t}/{m_code}/{yr:04d}/{mo:02d}/"
+            try:
+                html = _http_get_bytes(idx_url, timeout_s=timeout_s).decode("utf-8", errors="ignore")
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                errors.append(f"STEP {idx_url}: {exc}")
+                continue
+            for href in re.findall(r'href="([^"]+\.EOF(?:\.zip)?)"', html, flags=re.IGNORECASE):
+                fname = href.rsplit("/", 1)[-1]
+                parsed = _parse_eof_validity(fname)
+                if parsed is None:
+                    continue
+                pm, pa, gen_ts, vs, ve = parsed
+                if pm == m_code and pa == aux_t and vs <= (t_s - pad) and ve >= (t_s + pad):
+                    full_url = href if href.startswith(("http://", "https://")) else (idx_url + fname)
+                    step_candidates.append((gen_ts, full_url, fname))
+        if step_candidates:
+            step_candidates.sort(key=lambda item: item[0], reverse=True)
+            _gen, best_url, best_name = step_candidates[0]
+            try:
+                return _download_and_save(best_url, best_name)
+            except Exception as exc:
+                errors.append(f"STEP download {best_url}: {exc}")
+
+        # 2b. NASA ASF fallback mirror
+        asf_dir = f"https://s1qc.asf.alaska.edu/aux_{aux_t.lower()}/"
+        try:
+            html = _http_get_bytes(asf_dir, timeout_s=timeout_s).decode("utf-8", errors="ignore")
+            asf_candidates: List[Tuple[float, str, str]] = []
+            for href in re.findall(r'href="([^"]+\.EOF(?:\.zip)?)"', html, flags=re.IGNORECASE):
+                fname = href.rsplit("/", 1)[-1]
+                parsed = _parse_eof_validity(fname)
+                if parsed is None:
+                    continue
+                pm, pa, gen_ts, vs, ve = parsed
+                if pm == m_code and pa == aux_t and vs <= (t_s - pad) and ve >= (t_s + pad):
+                    full_url = href if href.startswith(("http://", "https://")) else (asf_dir + fname)
+                    asf_candidates.append((gen_ts, full_url, fname))
+            if asf_candidates:
+                asf_candidates.sort(key=lambda item: item[0], reverse=True)
+                _gen, best_url, best_name = asf_candidates[0]
+                return _download_and_save(best_url, best_name)
+        except Exception as exc:
+            errors.append(f"ASF {asf_dir}: {exc}")
+
+    detail = "; ".join(errors[-4:]) if errors else "no matching validity interval found"
+    raise FileNotFoundError(
+        f"No Sentinel-1 {m_code} {'/'.join(aux_types)} orbit file found covering {dt_utc.isoformat()} ({detail})."
+    )
+
+
 __all__ = [
     "compute_perpendicular_baseline",
+    "fetch_s1_orbit",
     "interpolate_orbit_hermite",
     "interpolate_orbit_hermite_pva",
     "parse_poeorb_eof",

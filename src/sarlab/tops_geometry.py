@@ -392,8 +392,12 @@ def geo_to_radar(
     max_iter: int = 10,
     tol_s: float = 1e-9,
     chunk_size: int = 200_000,
+    device: str = "auto",
 ) -> Dict[str, np.ndarray]:
     """Vectorized zero-Doppler Range-Doppler solver mapping WGS84 targets to radar coords."""
+    from .gpu import geo_to_radar_cuda, should_use_cuda
+
+    use_cuda = should_use_cuda(device)
     orb = orbit if orbit is not None else swath.orbit
     t_orb = orb.times_s
     t_min, t_max = float(t_orb[0]), float(t_orb[-1])
@@ -465,23 +469,39 @@ def geo_to_radar(
         else:
             eta_c = np.full(s1 - s0, eta0_clip, dtype=np.float64)
 
-        active = valid.copy()
-        for _ in range(n_it):
-            if not np.any(active):
-                break
-            idx_a = np.flatnonzero(active)
-            pos_a, vel_a, acc_a = interpolate_orbit_hermite_pva(orb, eta_c[idx_a])
-            diff = pos_a - p_tgt[idx_a]
-            f = np.sum(diff * vel_a, axis=1)
-            fp = np.sum(vel_a * vel_a, axis=1) + np.sum(diff * acc_a, axis=1)
-            step = np.where(np.abs(fp) > 1e-6, f / np.where(np.abs(fp) > 1e-6, fp, 1.0), 0.0)
-            eta_next = np.clip(eta_c[idx_a] - step, t_min, t_max)
-            done = np.abs(eta_next - eta_c[idx_a]) < tol
-            eta_c[idx_a] = eta_next
-            active[idx_a[done]] = False
+        if use_cuda:
+            idx_v = np.flatnonzero(valid)
+            eta_v, pos_v = geo_to_radar_cuda(
+                t_orb,
+                orb.positions,
+                orb.velocities,
+                p_tgt[idx_v],
+                eta_c[idx_v],
+                t_min,
+                t_max,
+                max_iter=n_it,
+                tol_s=tol,
+                chunk_size=max(cs, 500_000),
+            )
+            eta_c[idx_v] = eta_v
+        else:
+            active = valid.copy()
+            for _ in range(n_it):
+                if not np.any(active):
+                    break
+                idx_a = np.flatnonzero(active)
+                pos_a, vel_a, acc_a = interpolate_orbit_hermite_pva(orb, eta_c[idx_a])
+                diff = pos_a - p_tgt[idx_a]
+                f = np.sum(diff * vel_a, axis=1)
+                fp = np.sum(vel_a * vel_a, axis=1) + np.sum(diff * acc_a, axis=1)
+                step = np.where(np.abs(fp) > 1e-6, f / np.where(np.abs(fp) > 1e-6, fp, 1.0), 0.0)
+                eta_next = np.clip(eta_c[idx_a] - step, t_min, t_max)
+                done = np.abs(eta_next - eta_c[idx_a]) < tol
+                eta_c[idx_a] = eta_next
+                active[idx_a[done]] = False
 
-        idx_v = np.flatnonzero(valid)
-        pos_v, _vel_v, _acc_v = interpolate_orbit_hermite_pva(orb, eta_c[idx_v])
+            idx_v = np.flatnonzero(valid)
+            pos_v, _vel_v, _acc_v = interpolate_orbit_hermite_pva(orb, eta_c[idx_v])
         los = pos_v - p_tgt[idx_v]
         sr_m = np.linalg.norm(los, axis=1)
         sr_t = 2.0 * sr_m / SPEED_OF_LIGHT_M_S
@@ -668,6 +688,7 @@ def radar_to_geo(
     max_iter: int = 12,
     tol_m: float = 1e-3,
     chunk_size: int = 200_000,
+    device: str = "auto",
 ) -> Dict[str, np.ndarray]:
     """Vectorized zero-Doppler Range-Doppler-DEM solver mapping radar coords to WGS84.
 
@@ -675,6 +696,9 @@ def radar_to_geo(
     exact right-looking zero-Doppler circle centered at satellite position ``P(eta)``
     with radius equal to slant range ``R(sample)``.
     """
+    from .gpu import radar_to_geo_cuda, should_use_cuda
+
+    use_cuda = should_use_cuda(device)
     orb = orbit if orbit is not None else swath.orbit
     b = swath.bursts[burst_idx]
 
@@ -729,6 +753,54 @@ def radar_to_geo(
     cs = max(1, int(chunk_size))
     n_it = max(1, int(max_iter))
     tol = float(tol_m)
+
+    can_cuda_dem = dem_prep is None or bool(dem_prep["is_geo"])
+    if use_cuda and can_cuda_dem:
+        dem_arr_c = dem_prep["arr"] if dem_prep is not None else None
+        inv_abcdef = (
+            (
+                float(dem_prep["inv"].a),
+                float(dem_prep["inv"].b),
+                float(dem_prep["inv"].c),
+                float(dem_prep["inv"].d),
+                float(dem_prep["inv"].e),
+                float(dem_prep["inv"].f),
+            )
+            if dem_prep is not None
+            else None
+        )
+        eff_default_h = float(dem) if isinstance(dem, (int, float, np.floating, np.integer)) else float(default_height_m)
+        lon_all, lat_all, h_all, xyz_all = radar_to_geo_cuda(
+            pos_u,
+            n_perp_u,
+            c_perp_u,
+            inv_idx,
+            sr_all,
+            dem_arr_c,
+            inv_abcdef,
+            re_init=re_init,
+            default_h=eff_default_h,
+            geoid_offset_m=float(geoid_offset_m),
+            max_iter=n_it,
+            tol_m=tol,
+            chunk_size=max(cs, 500_000),
+        )
+        dir_all = (xyz_all - pos_u[inv_idx]) / np.maximum(sr_all[:, None], 1e-6)
+        lon_r = np.deg2rad(lon_all)
+        lat_r = np.deg2rad(lat_all)
+        normal = np.stack(
+            [np.cos(lat_r) * np.cos(lon_r), np.cos(lat_r) * np.sin(lon_r), np.sin(lat_r)],
+            axis=1,
+        )
+        inc_all = np.rad2deg(np.arccos(np.clip(np.sum((-dir_all) * normal, axis=1), -1.0, 1.0)))
+        return {
+            "lon_deg": lon_all.reshape(out_shape),
+            "lat_deg": lat_all.reshape(out_shape),
+            "height_m": h_all.reshape(out_shape),
+            "ecef_xyz": xyz_all.reshape(out_shape + (3,)),
+            "slant_range_m": sr_all.reshape(out_shape),
+            "incidence_deg": inc_all.reshape(out_shape),
+        }
 
     for s0 in range(0, n_pts, cs):
         s1 = min(n_pts, s0 + cs)

@@ -22,11 +22,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
-from scipy.ndimage import map_coordinates, uniform_filter
+from scipy.ndimage import distance_transform_edt, map_coordinates, uniform_filter
 from scipy.optimize import minimize_scalar
 
 from .io import read as read_raster
-from .orbit import interpolate_orbit_hermite, parse_poeorb_eof
+from .orbit import fetch_s1_orbit, interpolate_orbit_hermite, parse_poeorb_eof
 from .tops_geometry import (
     S1TopsSwath,
     _nearest_dc_poly,
@@ -297,6 +297,7 @@ def resample_tops_burst(
     spline_order: int = 3,
     geoid_offset_m: float = 0.0,
     primary_geo_cache: Optional[Dict[str, np.ndarray]] = None,
+    device: str = "auto",
 ) -> Dict[str, Any]:
     """Back-geocode and resample a secondary TOPS burst onto the primary burst grid.
 
@@ -327,6 +328,7 @@ def resample_tops_burst(
             samples_p,
             dem=dem_obj,
             geoid_offset_m=geoid_offset_m,
+            device=device,
         )
 
     lines_p_eta = bp.azimuth_time_s + np.arange(n_lines_p, dtype=np.float64)[:, None] * primary.azimuth_time_interval_s
@@ -339,6 +341,7 @@ def resample_tops_burst(
         geo["height_m"],
         burst_idx=secondary_burst,
         eta_init=eta_init_sec,
+        device=device,
     )
     sec_line = sec_rad["line_in_burst"]
     sec_sample = sec_rad["sample"]
@@ -719,6 +722,7 @@ def geocode_tops(
     bounds: Optional[Tuple[float, float, float, float]] = None,
     geoid_offset_m: float = 0.0,
     is_phase: bool = True,
+    device: str = "auto",
 ) -> RasterProduct:
     """Geocode a debursted/multilooked TOPS radar array onto a map-projected DEM grid."""
     from rasterio.transform import Affine
@@ -768,7 +772,7 @@ def geocode_tops(
         lat_2d = np.asarray(lats, dtype=np.float64).reshape(oh, ow)
 
     h_ell = np.where(np.isfinite(dem_sub), dem_sub, 0.0) + float(geoid_offset_m)
-    rad = geo_to_radar(swath, lon_2d, lat_2d, h_ell)
+    rad = geo_to_radar(swath, lon_2d, lat_2d, h_ell, device=device)
 
     eta = rad["azimuth_time_s"]
     sample = rad["sample"]
@@ -893,37 +897,259 @@ def geocode_tops(
     return out_prod
 
 
-def tops_interferogram(
+def discover_s1_subswaths(
+    safe_or_zip: Union[str, Path, Tuple[Union[bytes, str, Path], str]],
+    polarization: str = "VV",
+) -> List[str]:
+    """List available IW subswaths (e.g. ``['IW1', 'IW2', 'IW3']``) inside a Sentinel-1 product."""
+    pol = polarization.lower()
+    if isinstance(safe_or_zip, tuple) and len(safe_or_zip) == 2:
+        sw = parse_s1_tops_xml(safe_or_zip[0])
+        return [sw.subswath.upper()]
+
+    path = Path(safe_or_zip).expanduser()
+    if not path.exists():
+        raise FileNotFoundError(f"Sentinel-1 product not found: {path}")
+
+    names: List[str] = []
+    if path.is_dir():
+        ann_dir = path / "annotation"
+        if ann_dir.is_dir():
+            names = [p.name for p in sorted(ann_dir.glob("*.xml"))]
+    elif zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path, "r") as zf:
+            names = [
+                n for n in zf.namelist()
+                if "/annotation/" in n.lower()
+                and "/calibration/" not in n.lower()
+                and "/rfi/" not in n.lower()
+                and "noise" not in n.lower()
+                and n.lower().endswith(".xml")
+            ]
+
+    found: List[str] = []
+    for candidate in ("iw1", "iw2", "iw3"):
+        if any(candidate in n.lower() and pol in n.lower() for n in names):
+            found.append(candidate.upper())
+    if not found:
+        for candidate in ("iw1", "iw2", "iw3"):
+            if any(candidate in n.lower() for n in names):
+                found.append(candidate.upper())
+    return found
+
+
+def _resolve_subswath_list(
+    safe_or_zip: Union[str, Path, Tuple[Union[bytes, str, Path], str]],
+    subswath: Union[str, Sequence[str]],
+    polarization: str,
+) -> List[str]:
+    if isinstance(subswath, (list, tuple)):
+        items = [str(s).strip().upper() for s in subswath if str(s).strip()]
+        return items or discover_s1_subswaths(safe_or_zip, polarization=polarization)
+    raw = str(subswath or "IW1").strip().upper()
+    if raw in ("ALL", "AUTO", "IW"):
+        return discover_s1_subswaths(safe_or_zip, polarization=polarization)
+    if "," in raw or ";" in raw:
+        return [tok.strip() for tok in raw.replace(";", ",").split(",") if tok.strip()]
+    return [raw]
+
+
+def merge_tops_subswaths(
+    products: Sequence[RasterProduct],
+    *,
+    align_phase_offset: bool = True,
+    feather_px: int = 12,
+) -> RasterProduct:
+    """Seamlessly merge geocoded TOPS subswath interferograms (IW1+IW2+IW3).
+
+    Aligns inter-swath constant circular phase offsets over overlap zones using
+    coherence-weighted phasor averaging and blends seams via EDT feather weights
+    in complex ``(cos phi, sin phi)`` space.
+    """
+    if not products:
+        raise ValueError("merge_tops_subswaths requires at least one RasterProduct.")
+    if len(products) == 1:
+        return products[0]
+
+    from rasterio.transform import Affine
+    from rasterio.warp import Resampling, reproject
+
+    ref = products[0]
+    ref_crs = str(ref.crs or "EPSG:4326")
+    same_grid = all(
+        p.shape == ref.shape and tuple(p.transform) == tuple(ref.transform) and str(p.crs or "EPSG:4326") == ref_crs
+        for p in products[1:]
+    )
+
+    if same_grid:
+        out_shape = ref.shape
+        out_tf = tuple(float(v) for v in ref.transform)
+        reproj_items: List[Tuple[np.ndarray, np.ndarray]] = []
+        for p in products:
+            arr = np.asarray(p.array, dtype=np.float64)
+            coh = (
+                np.asarray(p.coherence, dtype=np.float64)
+                if p.coherence is not None and p.coherence.shape == out_shape
+                else np.where(np.isfinite(arr), 1.0, np.nan)
+            )
+            reproj_items.append((arr, coh))
+    else:
+        aff0 = Affine.from_gdal(*ref.transform)
+        dx = abs(float(aff0.a))
+        dy = abs(float(aff0.e))
+        b_list = [p.bounds for p in products]
+        west = min(b[0] for b in b_list)
+        south = min(b[1] for b in b_list)
+        east = max(b[2] for b in b_list)
+        north = max(b[3] for b in b_list)
+        ow = max(1, int(round((east - west) / dx)))
+        oh = max(1, int(round((north - south) / dy)))
+        out_shape = (oh, ow)
+        out_aff = Affine(dx, 0.0, west, 0.0, -dy, north)
+        out_tf = tuple(float(v) for v in out_aff.to_gdal())
+
+        reproj_items = []
+        for p in products:
+            src_arr = np.asarray(p.array, dtype=np.float64)
+            src_aff = Affine.from_gdal(*p.transform)
+            src_crs = str(p.crs or ref_crs)
+            src_re = np.where(np.isfinite(src_arr), np.cos(src_arr), np.nan)
+            src_im = np.where(np.isfinite(src_arr), np.sin(src_arr), np.nan)
+            dst_re = np.full(out_shape, np.nan, dtype=np.float64)
+            dst_im = np.full(out_shape, np.nan, dtype=np.float64)
+            reproject(src_re, dst_re, src_transform=src_aff, src_crs=src_crs, dst_transform=out_aff, dst_crs=ref_crs, src_nodata=np.nan, dst_nodata=np.nan, resampling=Resampling.bilinear)
+            reproject(src_im, dst_im, src_transform=src_aff, src_crs=src_crs, dst_transform=out_aff, dst_crs=ref_crs, src_nodata=np.nan, dst_nodata=np.nan, resampling=Resampling.bilinear)
+            mag = np.hypot(dst_re, dst_im)
+            dst_phi = np.where(np.isfinite(mag) & (mag > 1e-6), np.arctan2(dst_im, dst_re), np.nan)
+
+            src_coh = (
+                np.asarray(p.coherence, dtype=np.float64)
+                if p.coherence is not None and p.coherence.shape == p.shape
+                else np.where(np.isfinite(src_arr), 1.0, np.nan)
+            )
+            dst_coh = np.full(out_shape, np.nan, dtype=np.float64)
+            reproject(src_coh, dst_coh, src_transform=src_aff, src_crs=src_crs, dst_transform=out_aff, dst_crs=ref_crs, src_nodata=np.nan, dst_nodata=np.nan, resampling=Resampling.bilinear)
+            reproj_items.append((dst_phi, np.where(np.isfinite(dst_phi), np.clip(dst_coh, 0.0, 1.0), np.nan)))
+
+    f_px = max(1.0, float(feather_px))
+    acc_re = np.zeros(out_shape, dtype=np.float64)
+    acc_im = np.zeros(out_shape, dtype=np.float64)
+    acc_coh = np.zeros(out_shape, dtype=np.float64)
+    acc_wt = np.zeros(out_shape, dtype=np.float64)
+    offsets_rad: List[float] = [0.0]
+    merged_names: List[str] = []
+
+    for idx, (p, (phi, coh)) in enumerate(zip(products, reproj_items)):
+        sw_name = str(p.s1_metadata.get("subswath") or f"SW{idx + 1}")
+        merged_names.append(sw_name)
+        valid = np.isfinite(phi)
+        if not np.any(valid):
+            if idx > 0:
+                offsets_rad.append(0.0)
+            continue
+
+        if idx > 0 and align_phase_offset:
+            ovl = valid & (acc_wt > 0.0)
+            if np.any(ovl):
+                acc_phi = np.arctan2(acc_im[ovl], acc_re[ovl])
+                w_ovl = np.where(np.isfinite(coh[ovl]), np.clip(coh[ovl], 0.05, 1.0), 0.5)
+                d_phi = float(np.angle(np.sum(w_ovl * np.exp(1j * (acc_phi - phi[ovl])))))
+                phi = np.where(valid, phi + d_phi, np.nan)
+                offsets_rad.append(round(d_phi, 6))
+            else:
+                offsets_rad.append(0.0)
+        elif idx > 0:
+            offsets_rad.append(0.0)
+
+        dist = distance_transform_edt(valid)
+        w_feather = np.clip(dist / f_px, 0.05, 1.0)
+        w_coh = np.where(np.isfinite(coh), np.clip(coh, 0.05, 1.0), 0.5)
+        wt = np.where(valid, w_feather * w_coh, 0.0)
+
+        acc_re += wt * np.where(valid, np.cos(phi), 0.0)
+        acc_im += wt * np.where(valid, np.sin(phi), 0.0)
+        acc_coh += wt * np.where(np.isfinite(coh) & valid, coh, 0.0)
+        acc_wt += wt
+
+    has_data = acc_wt > 0.0
+    out_phi = np.where(has_data, np.arctan2(acc_im, acc_re), np.nan)
+    out_coh = np.where(has_data, np.clip(acc_coh / np.maximum(acc_wt, 1e-12), 0.0, 1.0), np.nan)
+    return RasterProduct(
+        array=out_phi,
+        transform=(out_tf[0], out_tf[1], out_tf[2], out_tf[3], out_tf[4], out_tf[5]),
+        crs=ref_crs,
+        units="rad",
+        coherence=out_coh,
+        s1_metadata={**ref.s1_metadata, "subswath": "+".join(merged_names)},
+        metadata={
+            **ref.metadata,
+            "engine": "sarlab-native-tops",
+            "mode": "wrapped_phase_tops_merged",
+            "subswaths_merged": merged_names,
+            "subswath_phase_offsets_rad": offsets_rad,
+            "stats": array_stats(out_phi),
+        },
+    )
+
+
+def _apply_auto_orbit(
+    swath: S1TopsSwath,
+    explicit_eof: Optional[Union[str, Path, bytes]],
+    auto_orbit: bool,
+    orbit_cache_dir: Optional[Union[str, Path]],
+    orbit_memo: Optional[Dict[Tuple[str, str], Path]] = None,
+) -> Tuple[S1TopsSwath, Optional[str]]:
+    if explicit_eof is not None:
+        return swath, str(explicit_eof)
+    if not auto_orbit or not swath.bursts:
+        return swath, None
+    t_utc = swath.bursts[0].azimuth_time_utc
+    key = (swath.mission, t_utc[:13])
+    if orbit_memo is not None and key in orbit_memo:
+        eof_p = orbit_memo[key]
+    else:
+        eof_p = fetch_s1_orbit(swath.mission, t_utc, cache_dir=orbit_cache_dir)
+        if orbit_memo is not None:
+            orbit_memo[key] = eof_p
+    return swath.with_orbit(parse_poeorb_eof(eof_p)), str(eof_p)
+
+
+def _run_single_subswath_interferogram(
     primary_safe: Union[str, Path, Tuple[Union[bytes, str, Path], str]],
     secondary_safe: Union[str, Path, Tuple[Union[bytes, str, Path], str]],
-    dem: Any,
+    dem_prod: Any,
     *,
-    subswath: str = "IW1",
-    polarization: str = "VV",
-    primary_orbit_eof: Optional[Union[str, Path, bytes]] = None,
-    secondary_orbit_eof: Optional[Union[str, Path, bytes]] = None,
-    burst_indices: Optional[Sequence[int]] = None,
-    bounds: Optional[Tuple[float, float, float, float]] = None,
-    apply_esd: bool = True,
-    remove_topo_phase: bool = True,
-    rg_looks: int = 10,
-    az_looks: int = 2,
-    coh_window: Tuple[int, int] = (5, 5),
-    geocode: bool = True,
-    output_crs: str = "EPSG:4326",
-    geoid_offset_m: float = 0.0,
-) -> RasterProduct:
-    """End-to-end native Level-1 Sentinel-1 IW TOPS SLC -> Geocoded Interferogram."""
-    pri_swath, pri_meas = open_s1_tops_safe(primary_safe, subswath=subswath, polarization=polarization, orbit_eof=primary_orbit_eof)
-    sec_swath, sec_meas = open_s1_tops_safe(secondary_safe, subswath=subswath, polarization=polarization, orbit_eof=secondary_orbit_eof)
-    dem_prod = _coerce_dem(dem)
+    sw_name: str,
+    polarization: str,
+    primary_orbit_eof: Optional[Union[str, Path, bytes]],
+    secondary_orbit_eof: Optional[Union[str, Path, bytes]],
+    auto_orbit: bool,
+    orbit_cache_dir: Optional[Union[str, Path]],
+    orbit_memo: Dict[Tuple[str, str], Path],
+    burst_indices: Optional[Sequence[int]],
+    bounds: Optional[Tuple[float, float, float, float]],
+    apply_esd: bool,
+    remove_topo_phase: bool,
+    rg_looks: int,
+    az_looks: int,
+    coh_window: Tuple[int, int],
+    geocode: bool,
+    output_crs: str,
+    geoid_offset_m: float,
+    device: str,
+) -> Optional[RasterProduct]:
+    pri_swath, pri_meas = open_s1_tops_safe(primary_safe, subswath=sw_name, polarization=polarization, orbit_eof=primary_orbit_eof)
+    sec_swath, sec_meas = open_s1_tops_safe(secondary_safe, subswath=sw_name, polarization=polarization, orbit_eof=secondary_orbit_eof)
+
+    pri_swath, pri_eof_used = _apply_auto_orbit(pri_swath, primary_orbit_eof, auto_orbit, orbit_cache_dir, orbit_memo)
+    sec_swath, sec_eof_used = _apply_auto_orbit(sec_swath, secondary_orbit_eof, auto_orbit, orbit_cache_dir, orbit_memo)
 
     matched = match_tops_bursts(pri_swath, sec_swath, bounds=bounds)
     if burst_indices is not None:
         want = {int(i) for i in burst_indices}
         matched = [(pi, si) for pi, si in matched if pi in want]
     if not matched:
-        raise ValueError("No overlapping Sentinel-1 TOPS bursts matched the requested inputs/bounds.")
+        return None
 
     pri_slcs: List[np.ndarray] = []
     sec_resamps: List[np.ndarray] = []
@@ -945,6 +1171,7 @@ def tops_interferogram(
             dem_prod,
             esd_shift_lines=0.0,
             geoid_offset_m=geoid_offset_m,
+            device=device,
         )
         pri_slcs.append(z_pri)
         sec_raws.append(z_sec)
@@ -959,7 +1186,6 @@ def tops_interferogram(
         for zp, zs, tphi in zip(pri_slcs, sec_list, topo_phases):
             ifg_b = zp * np.conj(zs)
             if remove_topo_phase:
-                # topo_phase_rad = -(4*pi/wl) * (R_sec - R_pri); I = z_pri * conj(z_sec) carries +(4*pi/wl)*(R_sec - R_pri)
                 ifg_b = ifg_b * np.exp(1j * np.nan_to_num(tphi, nan=0.0))
             out_ifgs.append(ifg_b)
         return out_ifgs
@@ -983,6 +1209,7 @@ def tops_interferogram(
                     esd_shift_lines=esd["az_shift_lines"],
                     geoid_offset_m=geoid_offset_m,
                     primary_geo_cache=gcache,
+                    device=device,
                 )
                 sec_resamps_2.append(res2["secondary_resampled"])
             sec_resamps = sec_resamps_2
@@ -1019,10 +1246,15 @@ def tops_interferogram(
             bounds=bounds,
             geoid_offset_m=geoid_offset_m,
             is_phase=True,
+            device=device,
         )
         prod.metadata["esd"] = esd_info
         prod.metadata["bursts_processed"] = pri_indices
         prod.metadata["topo_phase_removed"] = bool(remove_topo_phase)
+        if pri_eof_used:
+            prod.metadata["primary_orbit_eof"] = pri_eof_used
+        if sec_eof_used:
+            prod.metadata["secondary_orbit_eof"] = sec_eof_used
         return prod
 
     wrapped = np.where(np.abs(ifg_ml) > 1e-18, np.angle(ifg_ml), np.nan)
@@ -1052,13 +1284,85 @@ def tops_interferogram(
     )
 
 
+def tops_interferogram(
+    primary_safe: Union[str, Path, Tuple[Union[bytes, str, Path], str]],
+    secondary_safe: Union[str, Path, Tuple[Union[bytes, str, Path], str]],
+    dem: Any,
+    *,
+    subswath: Union[str, Sequence[str]] = "IW1",
+    polarization: str = "VV",
+    primary_orbit_eof: Optional[Union[str, Path, bytes]] = None,
+    secondary_orbit_eof: Optional[Union[str, Path, bytes]] = None,
+    auto_orbit: bool = False,
+    orbit_cache_dir: Optional[Union[str, Path]] = None,
+    burst_indices: Optional[Sequence[int]] = None,
+    bounds: Optional[Tuple[float, float, float, float]] = None,
+    apply_esd: bool = True,
+    remove_topo_phase: bool = True,
+    rg_looks: int = 10,
+    az_looks: int = 2,
+    coh_window: Tuple[int, int] = (5, 5),
+    geocode: bool = True,
+    output_crs: str = "EPSG:4326",
+    geoid_offset_m: float = 0.0,
+    device: str = "auto",
+) -> RasterProduct:
+    """End-to-end native Level-1 Sentinel-1 IW TOPS SLC -> Geocoded Interferogram.
+
+    Supports single subswath (``"IW1"``), multi-subswath merge (``"IW1,IW2"`` or
+    ``["IW1", "IW2"]``), or automatic subswath discovery (``"AUTO"`` / ``"ALL"``).
+    Set ``auto_orbit=True`` to automatically fetch & cache ESA ``AUX_POEORB`` orbits.
+    """
+    dem_prod = _coerce_dem(dem)
+    sw_list = _resolve_subswath_list(primary_safe, subswath, polarization)
+    if len(sw_list) > 1 and not geocode:
+        raise ValueError("Multi-subswath merge requires geocode=True.")
+
+    orbit_memo: Dict[Tuple[str, str], Path] = {}
+    results: List[RasterProduct] = []
+    for sw_name in sw_list:
+        res = _run_single_subswath_interferogram(
+            primary_safe,
+            secondary_safe,
+            dem_prod,
+            sw_name=sw_name,
+            polarization=polarization,
+            primary_orbit_eof=primary_orbit_eof,
+            secondary_orbit_eof=secondary_orbit_eof,
+            auto_orbit=auto_orbit,
+            orbit_cache_dir=orbit_cache_dir,
+            orbit_memo=orbit_memo,
+            burst_indices=burst_indices,
+            bounds=bounds,
+            apply_esd=apply_esd,
+            remove_topo_phase=remove_topo_phase,
+            rg_looks=rg_looks,
+            az_looks=az_looks,
+            coh_window=coh_window,
+            geocode=geocode,
+            output_crs=output_crs,
+            geoid_offset_m=geoid_offset_m,
+            device=device,
+        )
+        if res is not None:
+            results.append(res)
+
+    if not results:
+        raise ValueError("No overlapping Sentinel-1 TOPS bursts matched the requested inputs/bounds.")
+    if len(results) == 1:
+        return results[0]
+    return merge_tops_subswaths(results, align_phase_offset=True)
+
+
 def tops_stack(
     safe_scenes: Sequence[Union[str, Path, Tuple[Union[bytes, str, Path], str]]],
     dem: Any,
     *,
     dates: Optional[Sequence[str]] = None,
     orbit_eofs: Optional[Sequence[Optional[Union[str, Path, bytes]]]] = None,
-    subswath: str = "IW1",
+    auto_orbit: bool = False,
+    orbit_cache_dir: Optional[Union[str, Path]] = None,
+    subswath: Union[str, Sequence[str]] = "IW1",
     polarization: str = "VV",
     reference_index: int = 0,
     burst_indices: Optional[Sequence[int]] = None,
@@ -1081,15 +1385,13 @@ def tops_stack(
     reference_lonlat: Optional[Tuple[float, float]] = None,
     output_crs: str = "EPSG:4326",
     geoid_offset_m: float = 0.0,
+    device: str = "auto",
 ) -> TimeSeriesProduct:
     """Single-master multi-date raw Level-1 Sentinel-1 TOPS SLC -> TimeSeriesProduct.
 
-    Coregisters every acquisition once onto the reference date's radar grid (reusing
-    the Range-Doppler-DEM geometry across all secondary scenes — matching NASA ISCE3 /
-    COMPASS), forms per-burst flattened interferograms for the SBAS pair network,
-    debursts, multilooks, geocodes, filters, unwraps, runs triangle loop-closure QA,
-    inverts with coherence-weighted SBAS/NSBAS, and optionally applies spatiotemporal
-    APS filtering.
+    Supports single subswath (``"IW1"``), multi-subswath merge (``"IW1,IW2"`` /
+    ``"AUTO"``), automatic ESA ``AUX_POEORB`` download (``auto_orbit=True``), and
+    optional CUDA GPU acceleration (``device="auto"``).
     """
     from datetime import date as _date
 
@@ -1106,135 +1408,152 @@ def tops_stack(
         raise ValueError(f"reference_index {reference_index} out of range [0, {n_scenes - 1}].")
 
     dem_prod = _coerce_dem(dem)
+    sw_list = _resolve_subswath_list(safe_scenes[int(reference_index)], subswath, polarization)
+    orbit_memo: Dict[Tuple[str, str], Path] = {}
 
-    # 1. Open all scenes and sort chronologically (preserving reference identity)
-    entries: List[Dict[str, Any]] = []
-    for idx, scene in enumerate(safe_scenes):
-        eof = orbit_eofs[idx] if orbit_eofs is not None else None
-        sw, meas = open_s1_tops_safe(scene, subswath=subswath, polarization=polarization, orbit_eof=eof)
-        if not sw.bursts:
-            raise ValueError(f"Scene #{idx} contains no TOPS bursts.")
-        acq_s = float(sw.bursts[0].azimuth_time_s)
-        acq_date = str(dates[idx]) if dates is not None else str(sw.bursts[0].azimuth_time_utc)[:10]
-        entries.append(
-            {
-                "orig_idx": idx,
-                "is_ref": idx == int(reference_index),
-                "swath": sw,
-                "meas": meas,
-                "acq_s": acq_s,
-                "date": acq_date,
-            }
-        )
-    entries.sort(key=lambda item: item["acq_s"])
-    ref_pos = next(i for i, e in enumerate(entries) if e["is_ref"])
-    ref_entry = entries[ref_pos]
-    ref_swath: S1TopsSwath = ref_entry["swath"]
-    dates_sorted = [str(e["date"]) for e in entries]
+    # Prepare per-subswath coregistered stacks (each reusing geometry caches across all N-1 dates)
+    prepared_swaths: List[Dict[str, Any]] = []
+    dates_sorted: List[str] = []
+    ref_date_str = ""
+    esd_by_swath: Dict[str, Dict[str, Dict[str, Any]]] = {}
 
-    # 2. Intersect matched bursts across all scenes against reference swath
-    common_pri: Optional[set[int]] = None
-    pair_maps: List[Dict[int, int]] = []
-    for i, entry in enumerate(entries):
-        if i == ref_pos:
-            pmap = {b.index: b.index for b in ref_swath.bursts}
-            if bounds is not None:
-                m_ref = match_tops_bursts(ref_swath, ref_swath, bounds=bounds)
-                pmap = {pi: si for pi, si in m_ref}
-        else:
-            m = match_tops_bursts(ref_swath, entry["swath"], bounds=bounds)
-            pmap = {pi: si for pi, si in m}
-        pair_maps.append(pmap)
-        keys = set(pmap.keys())
-        common_pri = keys if common_pri is None else (common_pri & keys)
+    for sw_name in sw_list:
+        entries: List[Dict[str, Any]] = []
+        for idx, scene in enumerate(safe_scenes):
+            eof = orbit_eofs[idx] if orbit_eofs is not None else None
+            sw, meas = open_s1_tops_safe(scene, subswath=sw_name, polarization=polarization, orbit_eof=eof)
+            if not sw.bursts:
+                raise ValueError(f"Scene #{idx} subswath {sw_name} contains no TOPS bursts.")
+            sw, _eof_used = _apply_auto_orbit(sw, eof, auto_orbit, orbit_cache_dir, orbit_memo)
+            acq_s = float(sw.bursts[0].azimuth_time_s)
+            acq_date = str(dates[idx]) if dates is not None else str(sw.bursts[0].azimuth_time_utc)[:10]
+            entries.append(
+                {
+                    "orig_idx": idx,
+                    "is_ref": idx == int(reference_index),
+                    "swath": sw,
+                    "meas": meas,
+                    "acq_s": acq_s,
+                    "date": acq_date,
+                }
+            )
+        entries.sort(key=lambda item: item["acq_s"])
+        ref_pos = next(i for i, e in enumerate(entries) if e["is_ref"])
+        ref_entry = entries[ref_pos]
+        ref_swath: S1TopsSwath = ref_entry["swath"]
+        if not dates_sorted:
+            dates_sorted = [str(e["date"]) for e in entries]
+            ref_date_str = dates_sorted[ref_pos]
 
-    if burst_indices is not None:
-        want = {int(b) for b in burst_indices}
-        common_pri = (common_pri or set()) & want
+        common_pri: Optional[set[int]] = None
+        pair_maps: List[Dict[int, int]] = []
+        for i, entry in enumerate(entries):
+            if i == ref_pos:
+                pmap = {b.index: b.index for b in ref_swath.bursts}
+                if bounds is not None:
+                    m_ref = match_tops_bursts(ref_swath, ref_swath, bounds=bounds)
+                    pmap = {pi: si for pi, si in m_ref}
+            else:
+                m = match_tops_bursts(ref_swath, entry["swath"], bounds=bounds)
+                pmap = {pi: si for pi, si in m}
+            pair_maps.append(pmap)
+            keys = set(pmap.keys())
+            common_pri = keys if common_pri is None else (common_pri & keys)
 
-    ref_bursts = sorted(common_pri or set())
-    if not ref_bursts:
-        raise ValueError("No common overlapping TOPS bursts found across all stack scenes.")
+        if burst_indices is not None:
+            want = {int(b) for b in burst_indices}
+            common_pri = (common_pri or set()) & want
 
-    # 3. Read reference bursts ONCE and build reusable Range-Doppler-DEM geometry caches
-    ref_slcs: List[np.ndarray] = [
-        read_s1_burst(ref_entry["meas"], ref_swath, bi) for bi in ref_bursts
-    ]
-    geo_caches: List[Optional[Dict[str, np.ndarray]]] = [None] * len(ref_bursts)
-
-    # 4. Coregister every epoch ONCE onto the reference radar grid (flattened per burst)
-    flat_bursts_by_epoch: List[List[np.ndarray]] = []
-    esd_per_epoch: Dict[str, Dict[str, Any]] = {}
-
-    for i, entry in enumerate(entries):
-        if i == ref_pos:
-            flat_bursts_by_epoch.append(ref_slcs)
-            esd_per_epoch[entry["date"]] = {"az_shift_lines": 0.0, "applied": False, "is_reference": True}
+        ref_bursts = sorted(common_pri or set())
+        if not ref_bursts:
             continue
 
-        sec_swath: S1TopsSwath = entry["swath"]
-        pmap = pair_maps[i]
-        sec_raws: List[np.ndarray] = []
-        sec_resamps: List[np.ndarray] = []
-        topo_phases: List[np.ndarray] = []
-        for k, bi_ref in enumerate(ref_bursts):
-            bi_sec = pmap[bi_ref]
-            z_sec = read_s1_burst(entry["meas"], sec_swath, bi_sec)
-            sec_raws.append(z_sec)
-            res = resample_tops_burst(
-                z_sec,
-                ref_swath,
-                sec_swath,
-                bi_ref,
-                bi_sec,
-                dem_prod,
-                esd_shift_lines=0.0,
-                geoid_offset_m=geoid_offset_m,
-                primary_geo_cache=geo_caches[k],
+        ref_slcs: List[np.ndarray] = [read_s1_burst(ref_entry["meas"], ref_swath, bi) for bi in ref_bursts]
+        geo_caches: List[Optional[Dict[str, np.ndarray]]] = [None] * len(ref_bursts)
+        flat_bursts_by_epoch: List[List[np.ndarray]] = []
+        esd_per_epoch: Dict[str, Dict[str, Any]] = {}
+
+        for i, entry in enumerate(entries):
+            if i == ref_pos:
+                flat_bursts_by_epoch.append(ref_slcs)
+                esd_per_epoch[entry["date"]] = {"az_shift_lines": 0.0, "applied": False, "is_reference": True}
+                continue
+
+            sec_swath: S1TopsSwath = entry["swath"]
+            pmap = pair_maps[i]
+            sec_raws: List[np.ndarray] = []
+            sec_resamps: List[np.ndarray] = []
+            topo_phases: List[np.ndarray] = []
+            for k, bi_ref in enumerate(ref_bursts):
+                bi_sec = pmap[bi_ref]
+                z_sec = read_s1_burst(entry["meas"], sec_swath, bi_sec)
+                sec_raws.append(z_sec)
+                res = resample_tops_burst(
+                    z_sec,
+                    ref_swath,
+                    sec_swath,
+                    bi_ref,
+                    bi_sec,
+                    dem_prod,
+                    esd_shift_lines=0.0,
+                    geoid_offset_m=geoid_offset_m,
+                    primary_geo_cache=geo_caches[k],
+                    device=device,
+                )
+                if geo_caches[k] is None:
+                    geo_caches[k] = res["primary_geo_cache"]
+                sec_resamps.append(res["secondary_resampled"])
+                topo_phases.append(res["topo_phase_rad"])
+
+            esd_info: Dict[str, Any] = {"az_shift_lines": 0.0, "applied": False}
+            if apply_esd and len(ref_bursts) >= 2:
+                ifgs_ref = [
+                    zr * np.conj(zs) * np.exp(1j * np.nan_to_num(tp, nan=0.0))
+                    for zr, zs, tp in zip(ref_slcs, sec_resamps, topo_phases)
+                ]
+                esd = estimate_esd_shift(ifgs_ref, ref_swath, ref_bursts)
+                esd_info = {**esd, "applied": bool(esd["overlap_pixels"] > 0 and abs(esd["az_shift_lines"]) > 1e-6)}
+                if esd_info["applied"]:
+                    sec_resamps_2: List[np.ndarray] = []
+                    for k, bi_ref in enumerate(ref_bursts):
+                        bi_sec = pmap[bi_ref]
+                        res2 = resample_tops_burst(
+                            sec_raws[k],
+                            ref_swath,
+                            sec_swath,
+                            bi_ref,
+                            bi_sec,
+                            dem_prod,
+                            esd_shift_lines=esd["az_shift_lines"],
+                            geoid_offset_m=geoid_offset_m,
+                            primary_geo_cache=geo_caches[k],
+                            device=device,
+                        )
+                        sec_resamps_2.append(res2["secondary_resampled"])
+                    sec_resamps = sec_resamps_2
+
+            esd_per_epoch[entry["date"]] = esd_info
+            z_flat = (
+                [zs * np.exp(-1j * np.nan_to_num(tp, nan=0.0)) for zs, tp in zip(sec_resamps, topo_phases)]
+                if remove_topo_phase
+                else sec_resamps
             )
-            if geo_caches[k] is None:
-                geo_caches[k] = res["primary_geo_cache"]
-            sec_resamps.append(res["secondary_resampled"])
-            topo_phases.append(res["topo_phase_rad"])
+            flat_bursts_by_epoch.append(z_flat)
 
-        esd_info: Dict[str, Any] = {"az_shift_lines": 0.0, "applied": False}
-        if apply_esd and len(ref_bursts) >= 2:
-            ifgs_ref = [
-                zr * np.conj(zs) * np.exp(1j * np.nan_to_num(tp, nan=0.0))
-                for zr, zs, tp in zip(ref_slcs, sec_resamps, topo_phases)
-            ]
-            esd = estimate_esd_shift(ifgs_ref, ref_swath, ref_bursts)
-            esd_info = {**esd, "applied": bool(esd["overlap_pixels"] > 0 and abs(esd["az_shift_lines"]) > 1e-6)}
-            if esd_info["applied"]:
-                sec_resamps_2: List[np.ndarray] = []
-                for k, bi_ref in enumerate(ref_bursts):
-                    bi_sec = pmap[bi_ref]
-                    res2 = resample_tops_burst(
-                        sec_raws[k],
-                        ref_swath,
-                        sec_swath,
-                        bi_ref,
-                        bi_sec,
-                        dem_prod,
-                        esd_shift_lines=esd["az_shift_lines"],
-                        geoid_offset_m=geoid_offset_m,
-                        primary_geo_cache=geo_caches[k],
-                    )
-                    sec_resamps_2.append(res2["secondary_resampled"])
-                sec_resamps = sec_resamps_2
+        esd_by_swath[sw_name] = esd_per_epoch
+        prepared_swaths.append(
+            {
+                "sw_name": sw_name,
+                "ref_swath": ref_swath,
+                "ref_bursts": ref_bursts,
+                "flat_bursts_by_epoch": flat_bursts_by_epoch,
+            }
+        )
 
-        esd_per_epoch[entry["date"]] = esd_info
-        if remove_topo_phase:
-            # z_flat = z_resamp * exp(-j * topo_phase) so z_flat[i] * conj(z_flat[j]) cancels exact topo phase
-            z_flat = [
-                zs * np.exp(-1j * np.nan_to_num(tp, nan=0.0))
-                for zs, tp in zip(sec_resamps, topo_phases)
-            ]
-        else:
-            z_flat = sec_resamps
-        flat_bursts_by_epoch.append(z_flat)
+    if not prepared_swaths:
+        raise ValueError("No common overlapping TOPS bursts found across all stack scenes.")
 
-    # 5. Build SBAS pair network
+    # Build SBAS pair network
     if date_pairs is not None:
         pairs = [(int(a), int(b)) for a, b in date_pairs]
     else:
@@ -1266,60 +1585,59 @@ def tops_stack(
     if not pairs:
         raise ValueError("No interferogram pairs generated for tops_stack.")
 
-    # 6. Per-pair: burst interferogram -> deburst -> multilook -> geocode -> Goldstein -> unwrap (rad)
+    # Per-pair: form & geocode each subswath -> merge subswaths -> Goldstein -> unwrap (rad)
     unwrapped_list: List[RasterProduct] = []
     for i, j in pairs:
-        zi_bursts = flat_bursts_by_epoch[i]
-        zj_bursts = flat_bursts_by_epoch[j]
-        pair_burst_ifgs = [zi * np.conj(zj) for zi, zj in zip(zi_bursts, zj_bursts)]
-        pi_bursts = [np.abs(zi) ** 2 for zi in zi_bursts]
-        pj_bursts = [np.abs(zj) ** 2 for zj in zj_bursts]
+        sw_geos: List[RasterProduct] = []
+        for ps in prepared_swaths:
+            zi_bursts = ps["flat_bursts_by_epoch"][i]
+            zj_bursts = ps["flat_bursts_by_epoch"][j]
+            pair_burst_ifgs = [zi * np.conj(zj) for zi, zj in zip(zi_bursts, zj_bursts)]
+            pi_bursts = [np.abs(zi) ** 2 for zi in zi_bursts]
+            pj_bursts = [np.abs(zj) ** 2 for zj in zj_bursts]
 
-        ifg_deb, grid = deburst_tops(pair_burst_ifgs, ref_swath, ref_bursts)
-        p1_deb, _ = deburst_tops(pi_bursts, ref_swath, ref_bursts)
-        p2_deb, _ = deburst_tops(pj_bursts, ref_swath, ref_bursts)
+            ifg_deb, grid = deburst_tops(pair_burst_ifgs, ps["ref_swath"], ps["ref_bursts"])
+            p1_deb, _ = deburst_tops(pi_bursts, ps["ref_swath"], ps["ref_bursts"])
+            p2_deb, _ = deburst_tops(pj_bursts, ps["ref_swath"], ps["ref_bursts"])
 
-        ifg_ml, coh_ml = multilook_complex_interferogram(
-            ifg_deb, p1_deb, p2_deb, rg_looks=rg_looks, az_looks=az_looks, coh_window=coh_window
-        )
-        ml_grid = DeburstGrid(
-            eta_start_s=grid.eta_start_s,
-            azimuth_time_interval_s=grid.azimuth_time_interval_s,
-            slant_range_time_s=grid.slant_range_time_s,
-            range_sampling_rate_hz=grid.range_sampling_rate_hz,
-            sample_offset=grid.sample_offset,
-            n_lines=ifg_ml.shape[0],
-            n_samples=ifg_ml.shape[1],
-            rg_looks=max(1, int(rg_looks)),
-            az_looks=max(1, int(az_looks)),
-            burst_cut_rows=grid.burst_cut_rows,
-        )
-        geo_ifg = geocode_tops(
-            ifg_ml,
-            ref_swath,
-            ml_grid,
-            dem_prod,
-            coherence=coh_ml,
-            output_crs=output_crs,
-            bounds=bounds,
-            geoid_offset_m=geoid_offset_m,
-            is_phase=True,
-        )
-        filt = insar.goldstein_filter(geo_ifg, alpha=float(filter_alpha), adaptive=True)
-        unw = insar.phase_unwrap(
-            filt,
-            mode=unwrap_mode,
-            cost=unwrap_cost,
-            output_units="rad",
-        )
+            ifg_ml, coh_ml = multilook_complex_interferogram(
+                ifg_deb, p1_deb, p2_deb, rg_looks=rg_looks, az_looks=az_looks, coh_window=coh_window
+            )
+            ml_grid = DeburstGrid(
+                eta_start_s=grid.eta_start_s,
+                azimuth_time_interval_s=grid.azimuth_time_interval_s,
+                slant_range_time_s=grid.slant_range_time_s,
+                range_sampling_rate_hz=grid.range_sampling_rate_hz,
+                sample_offset=grid.sample_offset,
+                n_lines=ifg_ml.shape[0],
+                n_samples=ifg_ml.shape[1],
+                rg_looks=max(1, int(rg_looks)),
+                az_looks=max(1, int(az_looks)),
+                burst_cut_rows=grid.burst_cut_rows,
+            )
+            sw_geos.append(
+                geocode_tops(
+                    ifg_ml,
+                    ps["ref_swath"],
+                    ml_grid,
+                    dem_prod,
+                    coherence=coh_ml,
+                    output_crs=output_crs,
+                    bounds=bounds,
+                    geoid_offset_m=geoid_offset_m,
+                    is_phase=True,
+                    device=device,
+                )
+            )
+        geo_ifg = merge_tops_subswaths(sw_geos, align_phase_offset=True) if len(sw_geos) > 1 else sw_geos[0]
+        filt = insar.goldstein_filter(geo_ifg, alpha=float(filter_alpha), adaptive=True, device=device)
+        unw = insar.phase_unwrap(filt, mode=unwrap_mode, cost=unwrap_cost, output_units="rad")
         unwrapped_list.append(unw)
 
-    # 7. Network triangle loop-closure QA
     loop_qa: Optional[Dict[str, Any]] = None
     if len(pairs) >= 3:
         loop_qa = insar.network_loop_closure(unwrapped_list, pairs, remove_offset=True)
 
-    # 8. Coherence-weighted SBAS / NSBAS time-series inversion
     ts = insar.sbas_timeseries(
         unwrapped_list,
         date_pairs=pairs,
@@ -1329,7 +1647,6 @@ def tops_stack(
         weighting="coherence",
     )
 
-    # 9. Optional spatiotemporal APS filtering (LiCSBAS Step 16)
     if apply_aps_filter and len(dates_sorted) >= 4:
         ts = insar.spatiotemporal_filter(
             ts,
@@ -1337,14 +1654,22 @@ def tops_stack(
             temporal_sigma_days=temporal_sigma_days,
         )
 
-    # 10. Attach full stack provenance metadata
+    sw_names_used = [ps["sw_name"] for ps in prepared_swaths]
     ts.metadata.update(
         {
             "engine": "sarlab-native-tops-stack",
-            "bursts_processed": ref_bursts,
+            "subswaths_merged": sw_names_used,
+            "bursts_processed": (
+                prepared_swaths[0]["ref_bursts"]
+                if len(prepared_swaths) == 1
+                else {ps["sw_name"]: ps["ref_bursts"] for ps in prepared_swaths}
+            ),
             "date_pairs": [list(p) for p in pairs],
-            "reference_date": dates_sorted[ref_pos],
-            "esd_per_epoch": esd_per_epoch,
+            "reference_date": ref_date_str,
+            "esd_per_epoch": (
+                esd_by_swath[sw_names_used[0]] if len(sw_names_used) == 1 else esd_by_swath
+            ),
+            "auto_orbit": bool(auto_orbit),
             "loop_closure": loop_qa,
             "rg_looks": max(1, int(rg_looks)),
             "az_looks": max(1, int(az_looks)),
@@ -1357,9 +1682,11 @@ def tops_stack(
 __all__ = [
     "DeburstGrid",
     "deburst_tops",
+    "discover_s1_subswaths",
     "estimate_esd_shift",
     "geocode_tops",
     "match_tops_bursts",
+    "merge_tops_subswaths",
     "multilook_complex_interferogram",
     "open_s1_tops_safe",
     "read_s1_burst",
