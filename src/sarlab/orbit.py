@@ -133,6 +133,69 @@ def interpolate_orbit_hermite(
     return pos_out, vel_out
 
 
+def interpolate_orbit_hermite_pva(
+    track: OrbitTrack, query_times_s: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Evaluate cubic Hermite ECEF position (m), velocity (m/s), and acceleration (m/s^2).
+
+    Raises ValueError if any query timestamp lies outside the track OSV time span.
+    """
+    t = track.times_s
+    p = track.positions
+    v = track.velocities
+    q = np.atleast_1d(np.asarray(query_times_s, dtype=np.float64))
+
+    if np.any(q < t[0]) or np.any(q > t[-1]):
+        raise ValueError(
+            f"Query time outside orbit OSV span [{t[0]:.3f}, {t[-1]:.3f}] s."
+        )
+
+    idx = np.searchsorted(t, q, side="right") - 1
+    idx = np.clip(idx, 0, len(t) - 2)
+
+    t0 = t[idx]
+    t1 = t[idx + 1]
+    dt = t1 - t0
+    if np.any(dt <= 0.0):
+        raise ValueError("Orbit state vector timestamps must be strictly increasing.")
+
+    u = (q - t0) / dt
+    u2 = u * u
+    u3 = u2 * u
+
+    h00 = (2.0 * u3 - 3.0 * u2 + 1.0)[:, None]
+    h10 = (u3 - 2.0 * u2 + u)[:, None]
+    h01 = (-2.0 * u3 + 3.0 * u2)[:, None]
+    h11 = (u3 - u2)[:, None]
+
+    dh00 = (6.0 * u2 - 6.0 * u)[:, None]
+    dh10 = (3.0 * u2 - 4.0 * u + 1.0)[:, None]
+    dh01 = (-6.0 * u2 + 6.0 * u)[:, None]
+    dh11 = (3.0 * u2 - 2.0 * u)[:, None]
+
+    ddh00 = (12.0 * u - 6.0)[:, None]
+    ddh10 = (6.0 * u - 4.0)[:, None]
+    ddh01 = (-12.0 * u + 6.0)[:, None]
+    ddh11 = (6.0 * u - 2.0)[:, None]
+
+    dt_col = dt[:, None]
+    p0, p1 = p[idx], p[idx + 1]
+    v0, v1 = v[idx], v[idx + 1]
+
+    pos_out = h00 * p0 + h10 * dt_col * v0 + h01 * p1 + h11 * dt_col * v1
+    vel_out = (dh00 * p0 + dh10 * dt_col * v0 + dh01 * p1 + dh11 * dt_col * v1) / dt_col
+    acc_out = (ddh00 * p0 + ddh10 * dt_col * v0 + ddh01 * p1 + ddh11 * dt_col * v1) / (dt_col * dt_col)
+    return pos_out, vel_out, acc_out
+
+
+__all__ = [
+    "compute_perpendicular_baseline",
+    "interpolate_orbit_hermite",
+    "interpolate_orbit_hermite_pva",
+    "parse_poeorb_eof",
+]
+
+
 def compute_perpendicular_baseline(
     ref_pos: np.ndarray,
     ref_vel: np.ndarray,

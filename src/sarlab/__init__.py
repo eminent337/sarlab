@@ -34,6 +34,7 @@ from .io import (
 from .orbit import (
     compute_perpendicular_baseline,
     interpolate_orbit_hermite,
+    interpolate_orbit_hermite_pva,
     parse_poeorb_eof,
 )
 from .sar import (
@@ -50,6 +51,18 @@ from .sar import (
     terrain_correct,
 )
 from .tops import prepare_tops_slc_pair, probe_tops_backends
+from .tops_geometry import (
+    S1BurstInfo,
+    S1TopsSwath,
+    compute_tops_deramp_phase,
+    deramp_burst,
+    ecef_to_llh,
+    geo_to_radar,
+    llh_to_ecef,
+    parse_s1_tops_xml,
+    reramp_burst,
+    tops_backgeocode,
+)
 from .types import (
     LOSGeometry,
     NISAR_LBAND_WAVELENGTH_M,
@@ -77,6 +90,8 @@ __all__ = [
     "RasterProduct",
     "S1_ASCENDING",
     "S1_DESCENDING",
+    "S1BurstInfo",
+    "S1TopsSwath",
     "SENTINEL1_WAVELENGTH_M",
     "SPEED_OF_LIGHT_M_S",
     "SUPPORTED_OPERATORS",
@@ -89,14 +104,20 @@ __all__ = [
     "capabilities",
     "ccd_detect",
     "compute_perpendicular_baseline",
+    "compute_tops_deramp_phase",
     "coregister",
     "count_phase_residues",
+    "deramp_burst",
     "dualpol_indices",
+    "ecef_to_llh",
     "flood_detect",
+    "geo_to_radar",
     "goldstein_filter",
     "gpu_info",
     "interferogram",
     "interpolate_orbit_hermite",
+    "interpolate_orbit_hermite_pva",
+    "llh_to_ecef",
     "load_gacos_ztd",
     "loop_closure_check",
     "los_decompose",
@@ -104,6 +125,7 @@ __all__ = [
     "network_loop_closure",
     "parse_poeorb_eof",
     "parse_s1_annotation_xml",
+    "parse_s1_tops_xml",
     "phase_unwrap",
     "prepare_tops_slc_pair",
     "probe_tops_backends",
@@ -115,6 +137,7 @@ __all__ = [
     "read_nisar_gslc",
     "read_nisar_gunw",
     "read_opera_disp",
+    "reramp_burst",
     "s1_burst_subset",
     "sbas_invert",
     "sbas_timeseries",
@@ -123,6 +146,7 @@ __all__ = [
     "subset",
     "terrain_correct",
     "topo_phase_removal",
+    "tops_backgeocode",
     "write_geojson",
     "write_geotiff",
 ]

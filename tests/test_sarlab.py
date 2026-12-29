@@ -903,6 +903,136 @@ def test_lazy_hdf5_window_slicing_masks_and_stream_support(tmp_path: Path) -> No
     assert ar.s1_metadata["wavelength_m"] == pytest.approx(sar.SPEED_OF_LIGHT_M_S / freq_s1, abs=1e-5)
 
 
+def test_wgs84_ecef_roundtrip_and_hermite_pva_acceleration() -> None:
+    lons = np.array([0.0, -0.187, 15.0, -120.5, 179.9])
+    lats = np.array([0.0, 5.6037, 37.75, 45.2, -77.8])
+    hs = np.array([0.0, 62.0, 3329.0, 1200.0, 150.0])
+
+    xyz = sar.llh_to_ecef(lons, lats, hs)
+    lon2, lat2, h2 = sar.ecef_to_llh(xyz)
+    assert float(np.max(np.abs(lon2 - lons))) < 1e-7
+    assert float(np.max(np.abs(lat2 - lats))) < 1e-7
+    assert float(np.max(np.abs(h2 - hs))) < 1e-4
+
+    eof_bytes, radius, omega, t0_s = _make_circular_orbit_eof(t_step_s=10.0, count=12)
+    track = sar.parse_poeorb_eof(eof_bytes)
+    offsets = np.arange(5.0, 100.0, 10.0)
+    pos, vel, acc = sar.interpolate_orbit_hermite_pva(track, t0_s + offsets)
+    true_acc = -(omega ** 2) * pos
+    assert float(np.max(np.linalg.norm(acc - true_acc, axis=1))) < 1e-3
+    assert vel.shape == pos.shape
+
+
+def test_tops_xml_geo_to_radar_deramp_and_backgeocode() -> None:
+    t0 = datetime(2026, 10, 30, 5, 4, 0, tzinfo=timezone.utc)
+    r_sat = 7071000.0
+    v_sat = 7500.0
+    omega = v_sat / r_sat
+    osvs = []
+    for i in range(12):
+        dt = i * 5.0
+        utc = (t0 + timedelta(seconds=dt)).strftime("%Y-%m-%dT%H:%M:%S.%f")
+        a = omega * dt
+        x, y, z = r_sat * math.cos(a), 0.0, r_sat * math.sin(a)
+        vx, vy, vz = -r_sat * omega * math.sin(a), 0.0, r_sat * omega * math.cos(a)
+        osvs.append(
+            f"<orbit><time>{utc}</time><position><x>{x}</x><y>{y}</y><z>{z}</z></position>"
+            f"<velocity><x>{vx}</x><y>{vy}</y><z>{vz}</z></velocity></orbit>"
+        )
+    burst_t = (t0 + timedelta(seconds=20.0)).strftime("%Y-%m-%dT%H:%M:%S.%f")
+    xml = f"""
+    <product>
+      <adsHeader>
+        <missionId>S1D</missionId><swath>IW1</swath><polarisation>VV</polarisation>
+      </adsHeader>
+      <generalAnnotation>
+        <orbitList>{''.join(osvs)}</orbitList>
+        <productInformation>
+          <pass>Descending</pass>
+          <radarFrequency>5.40500045433435e9</radarFrequency>
+          <azimuthSteeringRate>1.590368784</azimuthSteeringRate>
+          <rangeSamplingRate>6.434523812571428e7</rangeSamplingRate>
+        </productInformation>
+      </generalAnnotation>
+      <imageAnnotation>
+        <imageInformation>
+          <azimuthTimeInterval>2.0555563e-3</azimuthTimeInterval>
+          <rangePixelSpacing>2.329562</rangePixelSpacing>
+          <slantRangeTime>5.3e-3</slantRangeTime>
+          <numberOfLines>1500</numberOfLines>
+          <numberOfSamples>2000</numberOfSamples>
+        </imageInformation>
+      </imageAnnotation>
+      <swathTiming>
+        <linesPerBurst>1500</linesPerBurst>
+        <samplesPerBurst>2000</samplesPerBurst>
+        <burstList>
+          <burst>
+            <azimuthTime>{burst_t}</azimuthTime>
+            <sensingTime>{burst_t}</sensingTime>
+            <byteOffset>100</byteOffset>
+            <burstId>265044</burstId>
+            <firstValidSample>0 0 0</firstValidSample>
+            <lastValidSample>1999 1999 1999</lastValidSample>
+          </burst>
+        </burstList>
+      </swathTiming>
+      <dopplerCentroid><dcEstimateList>
+        <dcEstimate>
+          <azimuthTime>{burst_t}</azimuthTime>
+          <t0>5.3e-3</t0>
+          <geometryDcPolynomial>-0.5 -100.0</geometryDcPolynomial>
+          <dataDcPolynomial>-1.0 -50.0</dataDcPolynomial>
+        </dcEstimate>
+      </dcEstimateList></dopplerCentroid>
+      <azimuthFmRate><azimuthFmRateList>
+        <azimuthFmRate>
+          <azimuthTime>{burst_t}</azimuthTime>
+          <t0>5.3e-3</t0>
+          <azimuthFmRatePolynomial>-2327.0 4.5e5</azimuthFmRatePolynomial>
+        </azimuthFmRate>
+      </azimuthFmRateList></azimuthFmRate>
+      <geolocationGrid><geolocationGridPointList></geolocationGridPointList></geolocationGrid>
+    </product>
+    """.encode("utf-8")
+
+    swath = sar.parse_s1_tops_xml(xml)
+    assert swath.mission == "S1D"
+    assert len(swath.bursts) == 1
+    assert swath.bursts[0].burst_id == 265044
+
+    # Deramp / reramp exact round-trip
+    ln = np.arange(32, dtype=np.float64)[:, None]
+    sp = np.arange(32, dtype=np.float64)[None, :]
+    phi, params = sar.compute_tops_deramp_phase(swath, 0, lines=ln, samples=sp)
+    assert params["k_s_hz_s"] > 0.0
+    assert params["k_a_mid_hz_s"] < 0.0
+    rng = np.random.default_rng(5)
+    z = rng.normal(size=(32, 32)) + 1j * rng.normal(size=(32, 32))
+    z_rt = sar.reramp_burst(sar.deramp_burst(z, phi), phi)
+    assert float(np.max(np.abs(z_rt - z))) < 1e-12
+
+    # Back-geocode identical swaths -> zero shift & zero phase; shifted orbit -> exact topo phase
+    lats = np.array([15.0, 15.1])
+    lons = np.array([2.0, 2.1])
+    hs = np.array([0.0, 500.0])
+    bg0 = sar.tops_backgeocode(swath, swath, lons, lats, hs)
+    assert float(np.max(np.abs(bg0["delta_line"]))) < 1e-9
+    assert float(np.max(np.abs(bg0["slant_range_diff_m"]))) < 1e-9
+
+    # Shift secondary orbit cross-track by +100 m along Y
+    shifted_vecs = [
+        sar.OrbitStateVector(v.utc_iso, v.timestamp_s, v.x, v.y + 100.0, v.z, v.vx, v.vy, v.vz)
+        for v in swath.orbit.vectors
+    ]
+    sec = swath.with_orbit(sar.OrbitTrack(swath.mission, swath.orbit.reference_utc, shifted_vecs))
+    bg = sar.tops_backgeocode(swath, sec, lons, lats, hs)
+    expected_phi = -(4.0 * math.pi / swath.wavelength_m) * bg["slant_range_diff_m"]
+    assert float(np.max(np.abs(bg["topo_phase_rad"] - expected_phi))) < 1e-9
+    assert float(np.max(np.abs(bg["slant_range_diff_m"]))) > 0.1
+
+
+
 
 
 
