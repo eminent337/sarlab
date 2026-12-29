@@ -369,47 +369,106 @@ def _decode_crs_dataset(obj: Any, default: str = "EPSG:4326") -> str:
     return default
 
 
+def _nisar_band_root(hf: Any, product: str) -> Tuple[str, str]:
+    for band in ("LSAR", "SSAR"):
+        root = f"/science/{band}/{product}"
+        if root in hf:
+            return band, root
+    raise KeyError(f"Neither /science/LSAR/{product} nor /science/SSAR/{product} found in HDF5 file.")
+
+
+def _nisar_wavelength_m(hf: Any, freq_base: str, band: str) -> float:
+    for cand in (
+        f"{freq_base}/centerFrequency",
+        f"{freq_base}/unwrappedInterferogram/centerFrequency",
+        f"{freq_base}/wrappedInterferogram/centerFrequency",
+    ):
+        obj = hf.get(cand)
+        if obj is not None:
+            try:
+                freq_hz = float(np.asarray(obj[()]).ravel()[0])
+                if np.isfinite(freq_hz) and freq_hz > 0:
+                    return SPEED_OF_LIGHT_M_S / freq_hz
+            except Exception:
+                continue
+    return NISAR_LBAND_WAVELENGTH_M if band == "LSAR" else 0.0937
+
+
 def read_nisar_gunw(
     path: Union[str, Path],
     *,
     frequency: str = "A",
-    polarization: str = "HH",
+    polarization: Optional[str] = None,
     layer: str = "unwrapped",
+    apply_ionosphere: bool = False,
     bounds: Optional[Tuple[float, float, float, float]] = None,
 ) -> RasterProduct:
-    """Read an official NASA NISAR Level-2 GUNW HDF5 interferogram product."""
+    """Read an official NASA NISAR Level-2 GUNW HDF5 interferogram product (LSAR/SSAR)."""
     import h5py
+    from scipy import ndimage
 
     p = Path(path).expanduser()
     if not p.is_file():
         raise FileNotFoundError(f"NISAR GUNW file not found: {p}")
 
     freq_grp = f"frequency{frequency.strip().upper()}"
-    pol = polarization.strip().upper()
     layer_key = layer.strip().lower()
-    base = f"/science/LSAR/GUNW/grids/{freq_grp}"
-    if layer_key == "wrapped":
-        ds_path = f"{base}/wrappedInterferogram/{pol}/wrappedInterferogram"
-        coh_path = f"{base}/wrappedInterferogram/{pol}/coherenceMagnitude"
-    else:
-        ds_path = f"{base}/unwrappedInterferogram/{pol}/unwrappedPhase"
-        coh_path = f"{base}/unwrappedInterferogram/{pol}/coherenceMagnitude"
+    ifg_group_name = "wrappedInterferogram" if layer_key == "wrapped" else "unwrappedInterferogram"
+    ds_name = "wrappedInterferogram" if layer_key == "wrapped" else "unwrappedPhase"
 
     with h5py.File(p, "r") as hf:
+        band, root = _nisar_band_root(hf, "GUNW")
+        base = f"{root}/grids/{freq_grp}"
+        ifg_grp_path = f"{base}/{ifg_group_name}"
+        if ifg_grp_path not in hf:
+            raise KeyError(f"Group '{ifg_grp_path}' not found in NISAR GUNW file: {p.name}")
+        ifg_grp = hf[ifg_grp_path]
+
+        if polarization is not None:
+            pol = polarization.strip().upper()
+        else:
+            pol = next(
+                (cand for cand in ("HH", "VV", "HV", "VH") if cand in ifg_grp),
+                None,
+            )
+            if pol is None:
+                raise KeyError(f"No supported polarization group found under '{ifg_grp_path}'.")
+
+        ds_path = f"{ifg_grp_path}/{pol}/{ds_name}"
+        coh_path = f"{ifg_grp_path}/{pol}/coherenceMagnitude"
         if ds_path not in hf:
             raise KeyError(f"Dataset '{ds_path}' not found in NISAR GUNW file: {p.name}")
+
         raw = np.asarray(hf[ds_path][()])
         if np.iscomplexobj(raw):
             arr = np.angle(raw).astype(np.float64)
             arr[~np.isfinite(raw.real) | ~np.isfinite(raw.imag)] = np.nan
         else:
             arr = raw.astype(np.float64)
+
+        ionosphere_corrected = False
+        if apply_ionosphere and layer_key != "wrapped":
+            iono_path = f"{ifg_grp_path}/{pol}/ionospherePhaseScreen"
+            if iono_path in hf:
+                iono = np.asarray(hf[iono_path][()], dtype=np.float64)
+                if iono.shape != arr.shape:
+                    zoom_factors = (arr.shape[0] / iono.shape[0], arr.shape[1] / iono.shape[1])
+                    iono_safe = np.nan_to_num(iono, nan=0.0)
+                    iono_valid = np.isfinite(iono).astype(np.float64)
+                    num = ndimage.zoom(iono_safe, zoom_factors, order=1)
+                    den = ndimage.zoom(iono_valid, zoom_factors, order=1)
+                    iono = np.where(den > 0.5, num / np.maximum(den, 1e-12), np.nan)
+                arr = arr - iono
+                ionosphere_corrected = True
+
         coh_arr: Optional[np.ndarray] = None
         if coh_path in hf:
             coh_raw = np.asarray(hf[coh_path][()], dtype=np.float64)
             coh_arr = np.clip(coh_raw, 0.0, 1.0)
-        x_ds = hf.get(f"{base}/unwrappedInterferogram/xCoordinates") or hf.get(f"{base}/xCoordinates")
-        y_ds = hf.get(f"{base}/unwrappedInterferogram/yCoordinates") or hf.get(f"{base}/yCoordinates")
+
+        wl_m = _nisar_wavelength_m(hf, base, band)
+        x_ds = hf.get(f"{ifg_grp_path}/xCoordinates") or hf.get(f"{base}/xCoordinates")
+        y_ds = hf.get(f"{ifg_grp_path}/yCoordinates") or hf.get(f"{base}/yCoordinates")
         if x_ds is not None and y_ds is not None:
             tf, flip_y = _grid_from_xy_coords(x_ds[()], y_ds[()])
             if flip_y:
@@ -418,27 +477,163 @@ def read_nisar_gunw(
                     coh_arr = coh_arr[::-1, :]
         else:
             tf = (0.0, 1.0, 0.0, 0.0, 0.0, -1.0)
-        proj_obj = hf.get(f"{base}/unwrappedInterferogram/projection") or hf.get(f"{base}/projection")
+        proj_obj = hf.get(f"{ifg_grp_path}/projection") or hf.get(f"{base}/projection")
         crs = _decode_crs_dataset(proj_obj, default="EPSG:4326")
 
     arr, coh_arr, tf = _crop_array_by_bounds(arr, tf, bounds, coh=coh_arr)
     if coh_arr is not None:
         coh_arr[~np.isfinite(arr)] = np.nan
+    meta: Dict[str, Any] = {
+        "engine": "h5py-nisar-gunw",
+        "mission": "NISAR",
+        "product_type": "GUNW",
+        "band": band,
+        "frequency": freq_grp,
+        "polarization": pol,
+        "layer": layer_key,
+        "coherence_source": "nisar_gunw" if coh_arr is not None else None,
+        "stats": array_stats(arr),
+    }
+    if apply_ionosphere:
+        meta["ionosphere_corrected"] = ionosphere_corrected
     return RasterProduct(
         array=arr,
         transform=tf,
         crs=crs,
         units="rad",
         coherence=coh_arr,
-        s1_metadata={"wavelength_m": NISAR_LBAND_WAVELENGTH_M, "mission": "NISAR"},
+        s1_metadata={"wavelength_m": wl_m, "mission": "NISAR", "band": band},
+        metadata=meta,
+        product_path=str(p),
+    )
+
+
+def read_nisar_gcov(
+    path: Union[str, Path],
+    *,
+    frequency: str = "A",
+    term: Optional[str] = None,
+    bounds: Optional[Tuple[float, float, float, float]] = None,
+) -> RasterProduct:
+    """Read an official NASA NISAR Level-2 GCOV RTC backscatter covariance HDF5 product (LSAR/SSAR)."""
+    import h5py
+
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise FileNotFoundError(f"NISAR GCOV file not found: {p}")
+
+    freq_grp = f"frequency{frequency.strip().upper()}"
+    with h5py.File(p, "r") as hf:
+        band, root = _nisar_band_root(hf, "GCOV")
+        base = f"{root}/grids/{freq_grp}"
+        if base not in hf:
+            raise KeyError(f"Group '{base}' not found in NISAR GCOV file: {p.name}")
+        fgrp = hf[base]
+
+        if term is not None:
+            chosen_term = term.strip().upper()
+        else:
+            chosen_term = next(
+                (cand for cand in ("HHHH", "VVVV", "HVHV", "VHVH") if cand in fgrp),
+                None,
+            )
+            if chosen_term is None:
+                raise KeyError(f"No diagonal covariance term (HHHH/VVVV/HVHV/VHVH) found under '{base}'.")
+        if chosen_term not in fgrp:
+            raise KeyError(f"Covariance term '{chosen_term}' not found under '{base}'.")
+
+        arr = np.asarray(fgrp[chosen_term][()], dtype=np.float64)
+        wl_m = _nisar_wavelength_m(hf, base, band)
+        x_ds = fgrp.get("xCoordinates")
+        y_ds = fgrp.get("yCoordinates")
+        if x_ds is not None and y_ds is not None:
+            tf, flip_y = _grid_from_xy_coords(x_ds[()], y_ds[()])
+            if flip_y:
+                arr = arr[::-1, :]
+        else:
+            tf = (0.0, 1.0, 0.0, 0.0, 0.0, -1.0)
+        crs = _decode_crs_dataset(fgrp.get("projection"), default="EPSG:4326")
+
+    arr, _coh, tf = _crop_array_by_bounds(arr, tf, bounds)
+    return RasterProduct(
+        array=arr,
+        transform=tf,
+        crs=crs,
+        units="linear_gamma0",
+        s1_metadata={"wavelength_m": wl_m, "mission": "NISAR", "band": band},
         metadata={
-            "engine": "h5py-nisar-gunw",
+            "engine": "h5py-nisar-gcov",
             "mission": "NISAR",
-            "product_type": "GUNW",
+            "product_type": "GCOV",
+            "band": band,
             "frequency": freq_grp,
-            "polarization": pol,
-            "layer": layer_key,
-            "coherence_source": "nisar_gunw" if coh_arr is not None else None,
+            "term": chosen_term,
+            "stats": array_stats(arr),
+        },
+        product_path=str(p),
+    )
+
+
+def read_nisar_gslc(
+    path: Union[str, Path],
+    *,
+    frequency: str = "A",
+    polarization: Optional[str] = None,
+    bounds: Optional[Tuple[float, float, float, float]] = None,
+) -> RasterProduct:
+    """Read an official NASA NISAR Level-2 GSLC geocoded complex SLC HDF5 product (LSAR/SSAR)."""
+    import h5py
+
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise FileNotFoundError(f"NISAR GSLC file not found: {p}")
+
+    freq_grp = f"frequency{frequency.strip().upper()}"
+    with h5py.File(p, "r") as hf:
+        band, root = _nisar_band_root(hf, "GSLC")
+        base = f"{root}/grids/{freq_grp}"
+        if base not in hf:
+            raise KeyError(f"Group '{base}' not found in NISAR GSLC file: {p.name}")
+        fgrp = hf[base]
+
+        if polarization is not None:
+            chosen_pol = polarization.strip().upper()
+        else:
+            chosen_pol = next(
+                (cand for cand in ("HH", "VV", "HV", "VH") if cand in fgrp),
+                None,
+            )
+            if chosen_pol is None:
+                raise KeyError(f"No polarization dataset (HH/VV/HV/VH) found under '{base}'.")
+        if chosen_pol not in fgrp:
+            raise KeyError(f"Polarization dataset '{chosen_pol}' not found under '{base}'.")
+
+        arr = np.asarray(fgrp[chosen_pol][()], dtype=np.complex128)
+        wl_m = _nisar_wavelength_m(hf, base, band)
+        x_ds = fgrp.get("xCoordinates")
+        y_ds = fgrp.get("yCoordinates")
+        if x_ds is not None and y_ds is not None:
+            tf, flip_y = _grid_from_xy_coords(x_ds[()], y_ds[()])
+            if flip_y:
+                arr = arr[::-1, :]
+        else:
+            tf = (0.0, 1.0, 0.0, 0.0, 0.0, -1.0)
+        crs = _decode_crs_dataset(fgrp.get("projection"), default="EPSG:4326")
+
+    arr, _coh, tf = _crop_array_by_bounds(arr, tf, bounds)
+    return RasterProduct(
+        array=arr,
+        transform=tf,
+        crs=crs,
+        units="complex_slc",
+        s1_metadata={"wavelength_m": wl_m, "mission": "NISAR", "band": band},
+        metadata={
+            "engine": "h5py-nisar-gslc",
+            "mission": "NISAR",
+            "product_type": "GSLC",
+            "band": band,
+            "frequency": freq_grp,
+            "polarization": chosen_pol,
             "stats": array_stats(arr),
         },
         product_path=str(p),
@@ -581,27 +776,28 @@ def _dispatch_hdf5_or_nc(
 ) -> RasterProduct:
     import h5py
 
+    dispatch: Optional[str] = None
     with h5py.File(path, "r") as hf:
-        if "/science/LSAR/GUNW" in hf:
-            is_nisar = True
-            is_aria = False
-            is_opera = False
+        if "/science/LSAR/GUNW" in hf or "/science/SSAR/GUNW" in hf:
+            dispatch = "nisar_gunw"
+        elif "/science/LSAR/GCOV" in hf or "/science/SSAR/GCOV" in hf:
+            dispatch = "nisar_gcov"
+        elif "/science/LSAR/GSLC" in hf or "/science/SSAR/GSLC" in hf:
+            dispatch = "nisar_gslc"
         elif "/science/grids/data/unwrappedPhase" in hf:
-            is_nisar = False
-            is_aria = True
-            is_opera = False
+            dispatch = "aria_gunw"
         elif "displacement" in hf and "temporal_coherence" in hf:
-            is_nisar = False
-            is_aria = False
-            is_opera = True
-        else:
-            is_nisar = is_aria = is_opera = False
+            dispatch = "opera_disp"
 
-    if is_nisar:
+    if dispatch == "nisar_gunw":
         return read_nisar_gunw(path, bounds=bounds)
-    if is_aria:
+    if dispatch == "nisar_gcov":
+        return read_nisar_gcov(path, bounds=bounds)
+    if dispatch == "nisar_gslc":
+        return read_nisar_gslc(path, bounds=bounds)
+    if dispatch == "aria_gunw":
         return read_aria_gunw(path, bounds=bounds)
-    if is_opera:
+    if dispatch == "opera_disp":
         return read_opera_disp(path, bounds=bounds)
     return _read_hdf5(path)
 
@@ -817,6 +1013,8 @@ __all__ = [
     "read",
     "read_aria_gunw",
     "read_interferogram",
+    "read_nisar_gcov",
+    "read_nisar_gslc",
     "read_nisar_gunw",
     "read_opera_disp",
     "write_geojson",

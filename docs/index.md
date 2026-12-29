@@ -6,7 +6,7 @@ Zero-SNAP, zero-Java native Python **SAR & InSAR** processing engine engineered 
 
 `sarlab` excels as a lightweight, cloud-native **InSAR time-series, filtering, unwrapping, QA, and multi-mission reader engine** compatible with:
 - **COMET-LiCSAR** wrapped & unwrapped GeoTIFFs (HTTP range-request windowing)
-- **NASA NISAR L2 GUNW** HDF5 (`frequencyA/unwrappedInterferogram` & `wrappedInterferogram`, L-band $\lambda = 0.2384\text{ m}$)
+- **NASA NISAR L2** HDF5 (`LSAR`/`SSAR`: **`GUNW`** with `ionospherePhaseScreen` subtraction, **`GCOV`** backscatter covariance, and **`GSLC`** complex geocoded SLCs, deriving exact wavelength from `centerFrequency`)
 - **NASA OPERA DISP-S1** NetCDF-4 (`displacement`, `temporal_coherence`)
 - **NASA/JPL ARIA S1 GUNW** NetCDF-4 (`/science/grids/data/unwrappedPhase`)
 - **MintPy** HDF5 archives (`velocity.h5`, `timeseries.h5`, `temporalCoherence.h5`)

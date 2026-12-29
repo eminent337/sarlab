@@ -729,4 +729,84 @@ def test_goldstein_float32_and_tiled_snaphu() -> None:
         assert float(np.nanmax(np.abs(err))) < 0.05
 
 
+def test_nisar_gcov_gslc_and_gunw_ionosphere_end_to_end(tmp_path: Path) -> None:
+    import h5py
+
+    h, w = 48, 48
+    x = np.linspace(500000.0, 500000.0 + (w - 1) * 10.0, w)
+    y = np.linspace(4180000.0 + (h - 1) * 10.0, 4180000.0, h)
+    freq_hz = 1.257e9
+    wl_m = sar.SPEED_OF_LIGHT_M_S / freq_hz
+
+    # 1. NISAR GUNW with ionospherePhaseScreen subtraction + exact centerFrequency wavelength
+    gunw_p = tmp_path / "NISAR_GUNW_IONO.h5"
+    with h5py.File(gunw_p, "w") as hf:
+        ug = hf.create_group("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram")
+        ug.create_dataset("xCoordinates", data=x)
+        ug.create_dataset("yCoordinates", data=y)
+        ug.create_dataset("projection", data=np.int32(32633))
+        hf["/science/LSAR/GUNW/grids/frequencyA"].create_dataset("centerFrequency", data=np.float64(freq_hz))
+        pol = ug.create_group("HH")
+        pol.create_dataset("unwrappedPhase", data=np.full((h, w), 3.2, dtype=np.float32))
+        pol.create_dataset("coherenceMagnitude", data=np.full((h, w), 0.88, dtype=np.float32))
+        pol.create_dataset("ionospherePhaseScreen", data=np.full((h, w), 1.2, dtype=np.float32))
+
+    pg_corr = sar.read_nisar_gunw(gunw_p, apply_ionosphere=True)
+    assert pg_corr.metadata["ionosphere_corrected"] is True
+    assert pg_corr.metadata["polarization"] == "HH"
+    assert pg_corr.s1_metadata["wavelength_m"] == pytest.approx(wl_m, abs=1e-6)
+    assert float(np.nanmean(pg_corr.array)) == pytest.approx(2.0, abs=1e-5)
+
+    # 2. NISAR GCOV dual-pol backscatter -> calibrate & dualpol_indices
+    gcov_p = tmp_path / "NISAR_GCOV.h5"
+    with h5py.File(gcov_p, "w") as hf:
+        fg = hf.create_group("/science/LSAR/GCOV/grids/frequencyA")
+        fg.create_dataset("HHHH", data=np.full((h, w), 0.25, dtype=np.float32))
+        fg.create_dataset("HVHV", data=np.full((h, w), 0.05, dtype=np.float32))
+        fg.create_dataset("xCoordinates", data=x)
+        fg.create_dataset("yCoordinates", data=y)
+        fg.create_dataset("projection", data=np.int32(32633))
+
+    hh = sar.read(gcov_p)  # auto-dispatch read_nisar_gcov
+    hv = sar.read_nisar_gcov(gcov_p, term="HVHV")
+    assert hh.metadata["product_type"] == "GCOV"
+    assert hh.units == "linear_gamma0"
+    hh_db = sar.calibrate(hh, to_db=True)
+    assert float(np.nanmean(hh_db.array)) == pytest.approx(10.0 * math.log10(0.25), abs=1e-2)
+    rvi = sar.dualpol_indices(hh, hv)
+    assert float(np.nanmean(rvi.array)) == pytest.approx(4.0 * 0.05 / (0.25 + 0.05), abs=1e-3)
+
+    # 3. NISAR GSLC complex pair -> interferogram -> goldstein -> unwrap (mm) recovers L-band bowl!
+    yy, xx = np.mgrid[0:h, 0:w]
+    true_mm = -40.0 * np.exp(-(((xx - w / 2) ** 2 + (yy - h / 2) ** 2) / (2 * 8.0 ** 2)))
+    def_rad = (4.0 * math.pi / (wl_m * 1000.0)) * true_mm
+    rng = np.random.default_rng(11)
+    phi1 = rng.uniform(-math.pi, math.pi, (h, w))
+    slc1 = np.exp(1j * phi1).astype(np.complex64)
+    slc2 = np.exp(1j * (phi1 - def_rad)).astype(np.complex64)
+
+    g1_p, g2_p = tmp_path / "NISAR_GSLC_1.h5", tmp_path / "NISAR_GSLC_2.h5"
+    for path, arr in ((g1_p, slc1), (g2_p, slc2)):
+        with h5py.File(path, "w") as hf:
+            fg = hf.create_group("/science/LSAR/GSLC/grids/frequencyA")
+            fg.create_dataset("HH", data=arr)
+            fg.create_dataset("centerFrequency", data=np.float64(freq_hz))
+            fg.create_dataset("xCoordinates", data=x)
+            fg.create_dataset("yCoordinates", data=y)
+            fg.create_dataset("projection", data=np.int32(32633))
+
+    g1 = sar.read(g1_p)  # auto-dispatch read_nisar_gslc
+    g2 = sar.read(g2_p)
+    assert g1.metadata["product_type"] == "GSLC"
+    assert g1.is_complex is True
+    assert g1.s1_metadata["wavelength_m"] == pytest.approx(wl_m, abs=1e-6)
+
+    ifg = sar.interferogram(g1, g2, coherence_window=5)
+    filt = sar.goldstein_filter(ifg, alpha=0.75, adaptive=True, fft_size=32, device="cpu")
+    unw_mm = sar.phase_unwrap(filt, mode="auto", output_units="mm")
+    diff = (unw_mm.array - np.nanmedian(unw_mm.array)) - (true_mm - np.nanmedian(true_mm))
+    assert float(np.sqrt(np.mean(diff ** 2))) < 2.5
+
+
+
 

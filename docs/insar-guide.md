@@ -34,10 +34,16 @@ vert = sarlab.los_decompose(
 )
 ```
 
-## 4. Multi-Mission Readers
+## 4. Multi-Mission Readers (NISAR L2 `GUNW`/`GCOV`/`GSLC`, OPERA, ARIA)
 
 ```python
-nisar = sarlab.read("NISAR_L2_PR_GUNW.h5")   # auto-dispatches read_nisar_gunw
+# Auto-dispatch by HDF5/NetCDF-4 schema (LSAR or SSAR)
+gunw  = sarlab.read_nisar_gunw("NISAR_L2_PR_GUNW.h5", apply_ionosphere=True)
+gcov  = sarlab.read_nisar_gcov("NISAR_L2_PR_GCOV.h5", term="HHHH")
+gslc1 = sarlab.read("NISAR_L2_PR_GSLC_1.h5")
+gslc2 = sarlab.read("NISAR_L2_PR_GSLC_2.h5")
+ifg   = sarlab.interferogram(gslc1, gslc2)  # true L-band / S-band complex interferogram!
+
 opera = sarlab.read("OPERA_L3_DISP-S1.nc")   # auto-dispatches read_opera_disp
 aria  = sarlab.read("S1-GUNW.nc")            # auto-dispatches read_aria_gunw
 ```
