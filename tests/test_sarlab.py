@@ -1620,6 +1620,113 @@ def test_tops_device_cpu_auto_and_cuda_guard() -> None:
             sar.geo_to_radar(swath, g_cpu["lon_deg"], g_cpu["lat_deg"], g_cpu["height_m"], device="cuda")
 
 
+def test_pytorch_float64_tops_kernels_match_numpy() -> None:
+    torch = pytest.importorskip("torch")
+    assert torch is not None
+    from rasterio.transform import Affine
+    from sarlab.gpu import geo_to_radar_cuda, radar_to_geo_cuda
+
+    _, swath = _make_synthetic_two_burst_swath(lines_per_burst=40, samples_per_burst=40, overlap_lines=10)
+    ln = np.array([5.0, 15.0, 20.0, 30.0, 35.0])
+    sp = np.array([4.0, 12.0, 20.0, 28.0, 36.0])
+
+    # Build a steep 3,000 m mountain DEM centered on burst 0
+    c_geo = sar.radar_to_geo(swath, 0, np.array([20.0]), np.array([20.0]), dem=0.0, device="cpu")
+    c_lon, c_lat = float(c_geo["lon_deg"][0]), float(c_geo["lat_deg"][0])
+    dh, dw = 100, 100
+    d_step = 0.002
+    lon_min = c_lon - (dw // 2) * d_step
+    lat_max = c_lat + (dh // 2) * d_step
+    yy, xx = np.mgrid[0:dh, 0:dw]
+    # Steep 3,500 m volcano slope (~35 deg foreshortening) to stress-test Newton-bisection
+    dem_arr = 3500.0 * np.exp(-(((xx - dw / 2) ** 2 + (yy - dh / 2) ** 2) / (2 * 6.0 ** 2)))
+    tf = (lon_min, d_step, 0.0, lat_max, 0.0, -d_step)
+    dem_prod = sar.RasterProduct(array=dem_arr, transform=tf, crs="EPSG:4326", units="m")
+
+    # 1. radar_to_geo_cuda (running exact PyTorch float64 kernel on CPU) vs NumPy CPU
+    np_geo = sar.radar_to_geo(swath, 0, ln, sp, dem=dem_prod, tol_m=1e-4, device="cpu")
+    eta_f = swath.bursts[0].azimuth_time_s + ln * swath.azimuth_time_interval_s
+    sr_all = 0.5 * sar.SPEED_OF_LIGHT_M_S * (swath.slant_range_time_s + sp / swath.range_sampling_rate_hz)
+    pos_u, vel_u = sar.interpolate_orbit_hermite(swath.orbit, eta_f)
+    v_hat = vel_u / np.linalg.norm(vel_u, axis=1, keepdims=True)
+    n_hat = -pos_u / np.linalg.norm(pos_u, axis=1, keepdims=True)
+    n_perp = n_hat - np.sum(n_hat * v_hat, axis=1, keepdims=True) * v_hat
+    n_perp /= np.linalg.norm(n_perp, axis=1, keepdims=True)
+    c_perp = np.cross(n_perp, v_hat)
+    inv = ~Affine.from_gdal(*tf)
+    inv_t = (float(inv.a), float(inv.b), float(inv.c), float(inv.d), float(inv.e), float(inv.f))
+
+    lon_pt, lat_pt, h_pt, xyz_pt = radar_to_geo_cuda(
+        pos_u,
+        n_perp,
+        c_perp,
+        np.arange(ln.size, dtype=np.int64),
+        sr_all,
+        dem_arr,
+        inv_t,
+        re_init=6371000.0,
+        default_h=0.0,
+        geoid_offset_m=0.0,
+        max_iter=40,
+        tol_m=1e-4,
+        torch_device="cpu",
+    )
+    from sarlab.tops_geometry import _sample_dem_llh
+
+    assert float(np.max(np.abs(np_geo["height_m"] - _sample_dem_llh(dem_prod, np_geo["lon_deg"], np_geo["lat_deg"])))) < 1e-3
+    assert float(np.max(np.abs(h_pt - _sample_dem_llh(dem_prod, lon_pt, lat_pt)))) < 1e-3
+    assert float(np.max(np.abs(lon_pt - np_geo["lon_deg"]))) < 1e-9
+    assert float(np.max(np.abs(lat_pt - np_geo["lat_deg"]))) < 1e-9
+    assert float(np.max(np.abs(h_pt - np_geo["height_m"]))) < 1e-4
+    assert float(np.max(np.linalg.norm(xyz_pt - np_geo["ecef_xyz"], axis=1))) < 1e-4
+
+    # 2. geo_to_radar_cuda (running exact PyTorch float64 kernel on CPU) vs NumPy CPU
+    np_rad = sar.geo_to_radar(swath, lon_pt, lat_pt, h_pt, burst_idx=0, device="cpu")
+    p_tgt = sar.llh_to_ecef(lon_pt, lat_pt, h_pt)
+    t_orb = swath.orbit.times_s
+    eta_init = np.full(ln.size, swath.bursts[0].mid_azimuth_time_s(swath.azimuth_time_interval_s))
+    eta_pt, pos_pt = geo_to_radar_cuda(
+        t_orb,
+        swath.orbit.positions,
+        swath.orbit.velocities,
+        p_tgt,
+        eta_init,
+        float(t_orb[0]),
+        float(t_orb[-1]),
+        max_iter=10,
+        tol_s=1e-9,
+        torch_device="cpu",
+    )
+    assert float(np.max(np.abs(eta_pt - np_rad["azimuth_time_s"]))) < 1e-9
+    np_pos_check, _ = sar.interpolate_orbit_hermite(swath.orbit, np_rad["azimuth_time_s"])
+    assert float(np.max(np.linalg.norm(pos_pt - np_pos_check, axis=1))) < 1e-4
+
+
+def test_esd_never_aliases_to_2pi_sidelobe() -> None:
+    _, pri = _make_synthetic_two_burst_swath(lines_per_burst=80, samples_per_burst=48, overlap_lines=24)
+    rng = np.random.default_rng(77)
+    injected_shift = 0.031
+    burst_ifgs = []
+    cohs = []
+    for bi in (0, 1):
+        phi_b, _ = sar.compute_tops_deramp_phase(pri, bi, include_dc=True)
+        base_p = rng.uniform(-math.pi, math.pi, size=phi_b.shape)
+        phi_s, _ = sar.compute_tops_deramp_phase(
+            pri,
+            bi,
+            lines=np.arange(phi_b.shape[0], dtype=np.float64)[:, None] - injected_shift,
+            samples=np.arange(phi_b.shape[1], dtype=np.float64)[None, :],
+            include_dc=True,
+        )
+        noise = rng.normal(0.0, 0.15, size=phi_b.shape)
+        burst_ifgs.append(np.exp(1j * (base_p + phi_b)) * np.conj(np.exp(1j * (base_p + phi_s + noise))))
+        cohs.append(np.full_like(phi_b, 0.85))
+
+    # Pass max_shift_lines=0.25 (> 2x the ESD 2*pi period) to verify principal-branch lock
+    esd = sar.estimate_esd_shift(burst_ifgs, pri, [0, 1], burst_coherences=cohs, max_shift_lines=0.25)
+    assert esd["az_shift_lines"] == pytest.approx(injected_shift, abs=0.002)
+
+
 
 
 

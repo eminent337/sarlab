@@ -435,7 +435,7 @@ def estimate_esd_shift(
     burst_coherences: Optional[Sequence[np.ndarray]] = None,
     coherence_threshold: float = 0.5,
     col_range: Optional[Tuple[int, int]] = None,
-    max_shift_lines: float = 0.15,
+    max_shift_lines: float = 0.05,
 ) -> Dict[str, Any]:
     """Estimate sub-millipixel constant azimuth misregistration via TOPS ESD.
 
@@ -560,21 +560,26 @@ def estimate_esd_shift(
     pre_phase = float(np.angle(np.sum(w_cat * z_cat)))
     mean_df = float(np.sum(w_cat * df_cat))
 
-    # Sign convention check (I = z_pri * conj(z_sec)):
+    # Unambiguous TOPS ESD principal-branch refinement (prevents +-2*pi sidelobe jumps):
     #   Sampling secondary at sec_line + delta_t/dt shifts arg(I_ESD) by -2*pi*df_ovl*delta_t.
-    #   Maximizing Re[sum w_p * z_p * exp(-j * 2*pi * df_p * delta_t)] recovers the exact
-    #   correction delta_t such that post-ESD arg(I_ESD) -> 0.
-    def _neg_obj(dt_s: float) -> float:
-        return -float(np.sum(w_cat * np.real(z_cat * np.exp(-1j * 2.0 * math.pi * df_cat * dt_s))))
+    #   Restrict the search to the unambiguous Nyquist half-period around the CRLB principal estimate.
+    nyquist_dt_s = 0.49 / max(abs(mean_df), 1.0)
+    search_dt_s = min(max_dt_s, nyquist_dt_s)
+    dt0 = (
+        float(np.clip(pre_phase / (2.0 * math.pi * mean_df), -search_dt_s, search_dt_s))
+        if abs(mean_df) > 1.0
+        else 0.0
+    )
+    lo = max(-search_dt_s, dt0 - 0.25 * nyquist_dt_s)
+    hi = min(search_dt_s, dt0 + 0.25 * nyquist_dt_s)
+    if hi <= lo:
+        dt_best = dt0
+    else:
+        def _neg_obj(dt_s: float) -> float:
+            return -float(np.sum(w_cat * np.real(z_cat * np.exp(-1j * 2.0 * math.pi * df_cat * dt_s))))
 
-    # Coarse grid search followed by Brent refinement to < 1e-9 s
-    grid_dt = np.linspace(-max_dt_s, max_dt_s, 121)
-    scores = [float(np.sum(w_cat * np.real(z_cat * np.exp(-1j * 2.0 * math.pi * df_cat * g)))) for g in grid_dt]
-    best_i = int(np.argmax(scores))
-    lo = float(grid_dt[max(0, best_i - 2)])
-    hi = float(grid_dt[min(len(grid_dt) - 1, best_i + 2)])
-    opt = minimize_scalar(_neg_obj, bounds=(lo, hi), method="bounded", options={"xatol": 1e-10})
-    dt_best = float(opt.x)
+        opt = minimize_scalar(_neg_obj, bounds=(lo, hi), method="bounded", options={"xatol": 1e-10})
+        dt_best = float(opt.x)
     shift_lines = dt_best / dt
     shift_mm = dt_best * v_ground_m_s * 1000.0
 

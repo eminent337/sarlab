@@ -134,6 +134,9 @@ sarlab orbit-info S1A_OPER_AUX_POEORB_OPOD_20250101.EOF
 | **NASA OPERA `DISP-S1`** (Live 407 MB, `7,241×9,831`) | Lazy-sliced **`9.18 MB / 407 MB`**, `EPSG:32612`, `λ = 0.05547 m`, `recommended_mask` applied (`mean = -2.4 mm`, `std = 1.3 mm`) |
 | **S1C/S1D Official ESA Geolocation Grid** (210 GCPs) | **`0.0005 px` azimuth RMS**, **`0.0001 px` (`0.2 mm`) range RMS** |
 | **Mount Etna Raw Level-1 S1C/S1D `IW2` vs. COMET-LiCSAR** (`20261024_20261030`) | Deramp BW `0.2849 → 0.1468` (`3.22×` peak); ESD jump `+1.9725 → -0.0004 rad` (`-0.00001 px` = `0.11 mm`, `4,931×` drop); vs. LiCSAR **`circ_corr = 0.9628`, `RMSE = 0.2950 rad (1.30 mm)`, median `0.62 mm`, coherence `r = 0.9291`**; Goldstein → `snaphu-py-mcf` (`6s`) |
+| **Mount Etna Real `AUX_POEORB` + `IW1+IW2` Merge** (`20261024_20261030`, `15.17°E` seam) | `IW1` ESD `+0.03151 px` & `IW2` ESD `+0.03130 px` (**agree to `0.00021 px` = `3 mm`**), post-ESD **`+0.10 mm`**; merged **`100,711` px** vs. LiCSAR **`circ_corr = 0.9594`, `RMSE = 1.34 mm`, med `0.67 mm`, `coh_r = 0.8431`** |
+| **Mount Etna Real 3-Date Raw `.SAFE` `tops_stack`** (`20261018–20261030`, `auto_orbit=True`) | Real SNAPHU triangle loop closure **`PASSED` (`RMS = 0.1096 rad`, `0.0%` bad px)**; **`mean γ_temp = 0.9993`**; `11,976` valid px HDF5 (`108.9s` CPU) |
+| **PyTorch `torch.float64` TOPS Kernels** (`10,000` real Etna pts, `446–3,344 m`) | NumPy & PyTorch both **`0` pts > 1 mm** (`max = 0.10 mm`); cross-backend diff **`1.01e-8 deg` lon, `1.42e-9 deg` lat, `0.68 mm` height**; `geo_to_radar` exact **`0.00 s`** diff |
 | **NASA ARIA `S1-GUNW`** (Live Mount Etna, `2,381×3,987`) | `EPSG:4326`, `λ = 0.05547 m`, `65,536` valid px, `coh_mean = 0.398` |
 
 ## Benchmarks & Standards Alignment

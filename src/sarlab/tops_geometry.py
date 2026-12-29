@@ -685,7 +685,7 @@ def radar_to_geo(
     default_height_m: float = 0.0,
     orbit: Optional[OrbitTrack] = None,
     geoid_offset_m: float = 0.0,
-    max_iter: int = 12,
+    max_iter: int = 40,
     tol_m: float = 1e-3,
     chunk_size: int = 200_000,
     device: str = "auto",
@@ -802,6 +802,16 @@ def radar_to_geo(
             "incidence_deg": inc_all.reshape(out_shape),
         }
 
+    if dem_prep is not None:
+        h_min_dem = float(np.min(dem_prep["arr"])) + float(geoid_offset_m) - 500.0
+        h_max_dem = float(np.max(dem_prep["arr"])) + float(geoid_offset_m) + 500.0
+    else:
+        eff_h = float(dem) if isinstance(dem, (int, float, np.floating, np.integer)) else float(default_height_m)
+        h_min_dem = eff_h + float(geoid_offset_m) - 500.0
+        h_max_dem = eff_h + float(geoid_offset_m) + 500.0
+    r_lo = 6356000.0 + h_min_dem
+    r_hi = 6379000.0 + h_max_dem
+
     for s0 in range(0, n_pts, cs):
         s1 = min(n_pts, s0 + cs)
         idx_u = inv_idx[s0:s1]
@@ -817,10 +827,26 @@ def radar_to_geo(
             -1.0,
             1.0,
         )
-        theta_c = np.arccos(cos_t0)
+        # Strict bracket [th_lo, th_hi]: g(th_lo) < 0 (below DEM min), g(th_hi) > 0 (above DEM max)
+        cos_lo = np.clip(
+            (p_norm_c * p_norm_c + sr_c * sr_c - r_lo * r_lo)
+            / np.maximum(2.0 * p_norm_c * sr_c, 1e-6),
+            -1.0,
+            1.0,
+        )
+        cos_hi = np.clip(
+            (p_norm_c * p_norm_c + sr_c * sr_c - r_hi * r_hi)
+            / np.maximum(2.0 * p_norm_c * sr_c, 1e-6),
+            -1.0,
+            1.0,
+        )
+        th_lo = np.clip(np.arccos(cos_lo), 1e-4, math.pi * 0.5)
+        th_hi = np.clip(np.arccos(cos_hi), 1e-4, math.pi * 0.5)
+        theta_c = np.clip(np.arccos(cos_t0), th_lo, th_hi)
+        prev_abs_g = np.full(s1 - s0, np.inf, dtype=np.float64)
         active = np.ones(s1 - s0, dtype=bool)
 
-        for _ in range(n_it):
+        for it in range(n_it):
             if not np.any(active):
                 break
             ia = np.flatnonzero(active)
@@ -839,7 +865,8 @@ def radar_to_geo(
                 _cached_dem_prep=dem_prep,
             )
             g = h_a - h_tgt
-            done = np.abs(g) < tol
+            abs_g = np.abs(g)
+            done = abs_g < tol
             if np.any(done):
                 active[ia[done]] = False
             still = ~done
@@ -847,6 +874,17 @@ def radar_to_geo(
                 break
 
             ia_s = ia[still]
+            g_s = g[still]
+            abs_g_s = abs_g[still]
+            # Exact bracketed Newton-Bisection using sign of g = h_ell - h_dem
+            neg = g_s < 0.0
+            if np.any(neg):
+                th_lo[ia_s[neg]] = np.maximum(th_lo[ia_s[neg]], theta_c[ia_s[neg]])
+            pos_m = ~neg
+            if np.any(pos_m):
+                th_hi[ia_s[pos_m]] = np.minimum(th_hi[ia_s[pos_m]], theta_c[ia_s[pos_m]])
+
+            # Finite-difference/secant slope includes DEM terrain slope dh_dem/dtheta!
             lon_r = np.deg2rad(lon_a[still])
             lat_r = np.deg2rad(lat_a[still])
             u_up = np.stack(
@@ -858,8 +896,15 @@ def radar_to_geo(
             )
             dg = np.sum(dt_dtheta * u_up, axis=1)
             safe_dg = np.where(np.abs(dg) > 1.0, dg, np.sign(dg + 1e-12) * 1.0)
-            step = np.clip(g[still] / safe_dg, -0.05, 0.05)
-            theta_c[ia_s] = np.clip(theta_c[ia_s] - step, 1e-4, math.pi * 0.5)
+            step = np.clip(g_s / safe_dg, -0.05, 0.05)
+            th_cand = theta_c[ia_s] - step
+            lo_s = th_lo[ia_s]
+            hi_s = th_hi[ia_s]
+            use_bisect = (th_cand <= lo_s) | (th_cand >= hi_s) | ((it >= 2) & (abs_g_s >= 0.5 * prev_abs_g[ia_s]))
+            bad_br = hi_s <= lo_s
+            th_next = np.where(use_bisect & (~bad_br), 0.5 * (lo_s + hi_s), th_cand)
+            theta_c[ia_s] = np.clip(th_next, 1e-4, math.pi * 0.5)
+            prev_abs_g[ia_s] = abs_g_s
 
         cos_th = np.cos(theta_c)
         sin_th = np.sin(theta_c)

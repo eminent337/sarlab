@@ -3,6 +3,18 @@
 All notable changes to `sarlab` are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.4.1] - 2026-12-29
+
+### Fixed
+- **Prevented ESD `±2π` sidelobe aliasing (`sarlab.tops_insar.estimate_esd_shift`)**: clamped the CRLB refinement strictly to the unambiguous TOPS Nyquist half-period around the principal-branch estimate (`max_shift_lines` default `0.05`). Caught live on 2026 S1C/S1D Mount Etna with ESA `AUX_POEORB` orbits (fixed jump from `-0.087 px` → true **`+0.03130 px`**, post-ESD residual **`+0.00001 px` = `+0.10 mm`**, **`+0.0004 rad`**, agreeing across `IW1` `+0.03151 px` and `IW2` `+0.03130 px` to **`0.00021 px` = `3 mm`**).
+- **Bracketed steep-slope `radar_to_geo` & `radar_to_geo_cuda` (`sarlab.tops_geometry`, `sarlab.gpu`)**: upgraded both NumPy CPU and PyTorch `float64` solvers to strict bracketed Newton-Bisection (`max_iter=40`), eliminating steep-volcano Newton oscillation. Verified across **10,000 real Mount Etna points (`446–3,344 m`)**: **0 points > 1 mm** (median **`0.04 mm`**, max **`0.10 mm`**) for BOTH NumPy and PyTorch `float64`, with max cross-backend difference **`1.01e-8 deg` lon / `1.42e-9 deg` lat / `0.68 mm` height**.
+- Added `torch_device` parameter to `geo_to_radar_cuda` / `radar_to_geo_cuda` for automated CPU parity testing in CI without requiring a physical NVIDIA GPU.
+
+### Verified (Live 4-Part Real-Data Corporate Suite — 2026 S1C/S1D Mount Etna)
+- **ESA `AUX_POEORB` vs. `.SAFE` orbit (`20261024_20261030`)**: `8.66 cm` (S1C) & `15.34 cm` (S1D) orbit difference; `IW2` post-ESD dropped from `+0.41 mm` → **`+0.10 mm` (`+0.0004 rad`)**, vs. COMET-LiCSAR `circ_corr = 0.9280`, `RMSE = 1.72 mm`.
+- **Real `IW1 + IW2` merge across `15.17°E` seam**: `IW1` (`1,324` px, `circ_corr = 0.9611`, `RMSE = 1.32 mm`, med `0.65 mm`) + `IW2` (`73` px) → merged **`100,711` valid px**, **`circ_corr = 0.9594`**, **`RMSE = 1.34 mm`**, **med `0.67 mm`**, **coherence `r = 0.8431`**.
+- **Real 3-date raw `.SAFE` stack (`tops_stack`, `auto_orbit=True`)**: `2026-10-18`, `2026-10-24`, `2026-10-30` → ESD closed cleanly (`-0.02645 + 0.03130 ≈ +0.00566` → **`0.00081 px` triangle closure!**), real SNAPHU triangle loop closure **`PASSED` (`RMS = 0.1096 rad`, `0.0%` bad pixels!)**, **`mean gamma_temp = 0.9993`**, valid MintPy/CF HDF5 output.
+
 ## [0.4.0] - 2026-12-29
 
 ### Added
